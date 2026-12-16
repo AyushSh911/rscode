@@ -281,7 +281,7 @@ fn main() -> anyhow::Result<()> {
     // windowsMainService.ts keeps the path as given (no realpath), so /var stays /var on macOS; a file path alone
     // opens an empty window with the file.
     let mut command_line = workbench::command_line::CommandLine::from_args(&parsed, &working_dir);
-    // The first start has no window to remove from: windowsMainService.ts opens the folders instead.
+    // The first start has no window to add to or remove from: windowsMainService.ts opens the folders instead.
     command_line.without_window();
     let workspace = command_line.workspaces.into_iter().next().map(Workspace::open).or_else(|| command_line.folder_uris.into_iter().next().map(Workspace::folder_uri));
     let files = command_line.files;

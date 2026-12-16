@@ -117,6 +117,11 @@ fn the_command_line_sorts_folders_files_and_the_wait_marker() {
     let added = command_line(&["-a", "folder"], &dir);
     assert_eq!((added.workspaces, added.folders_to_add), (Vec::new(), vec![dir.join("folder")]));
 
+    // No window to add to (first start, or the last one closed): the folders open as workspaces, none are added.
+    let mut add_first_start = command_line(&["-a", "folder"], &dir);
+    add_first_start.without_window();
+    assert_eq!((add_first_start.workspaces, add_first_start.folders_to_add), (vec![dir.join("folder")], Vec::new()));
+
     let removed = command_line(&["--remove", "folder"], &dir);
     assert_eq!((removed.workspaces, removed.folders_to_add, removed.folders_to_remove), (Vec::new(), Vec::new(), vec![dir.join("folder")]));
 
