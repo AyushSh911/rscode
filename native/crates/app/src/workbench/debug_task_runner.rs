@@ -389,9 +389,9 @@ mod tests {
             }
         }
         cx.run_until_parked();
-        assert!(!notifications(&workbench, cx).contains(&PAST_THE_TASKS.to_owned()), "the start waits for the platform preLaunchTask");
+        assert!(!dialogs(&workbench, cx).contains(&PAST_THE_TASKS.to_owned()), "the start waits for the platform preLaunchTask");
         end_task(&workbench, cx, 0);
-        assert!(notifications(&workbench, cx).contains(&PAST_THE_TASKS.to_owned()));
+        assert!(dialogs(&workbench, cx).contains(&PAST_THE_TASKS.to_owned()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
