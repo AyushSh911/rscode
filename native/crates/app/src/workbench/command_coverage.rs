@@ -10,7 +10,6 @@ use gpui::TestAppContext;
 use serde_json::Value;
 
 use crate::menus::{Entry, workbench_menus};
-use crate::workbench::editor_groups::tests::workbench_with;
 
 /// The ids named but knowingly without a handler, by area, each with the feature it waits for. An id leaves the list
 /// in the change that registers it.
@@ -103,12 +102,11 @@ const MISSING: &[&str] = &[
     // Debug: the breakpoints view keys, REPL console switching, the step-into-targets picker.
     "debug.openBreakpointToSide", "debug.removeBreakpoint", "debug.toggleBreakpoint",
     "workbench.action.debug.nextConsole", "workbench.action.debug.prevConsole", "workbench.action.debug.stepIntoTarget",
-    // Accessibility: accessible view actions, the accessible diff viewer (F7 in a diff editor), the cursor
-    // announcement, widget navigation.
+    // Accessibility: accessible view actions, the accessible diff viewer (F7 in a diff editor), widget navigation.
     "editor.action.accessibleDiffViewer.next", "editor.action.accessibleDiffViewer.prev",
     "editor.action.accessibleViewAcceptInlineCompletion", "editor.action.accessibleViewGoToSymbol",
     "editor.action.accessibleViewNextCodeBlock", "editor.action.accessibleViewPreviousCodeBlock",
-    "editor.action.announceCursorPosition", "widgetNavigation.focusNext", "widgetNavigation.focusPrevious",
+    "widgetNavigation.focusNext", "widgetNavigation.focusPrevious",
     // Suggest widget: tab completion (`editor.tabCompletion`), focusing the details, copy, explain mode.
     "insertBestCompletion", "insertNextSuggestion", "insertPrevSuggestion", "suggestWidgetCopy", "toggleExplainMode",
     "toggleSuggestionFocus",
@@ -159,6 +157,10 @@ fn named_commands() -> BTreeMap<String, BTreeSet<&'static str>> {
     for (os, table) in tables {
         let rules: Vec<Value> = serde_json::from_str(table).unwrap();
         for command in rules.iter().filter_map(|rule| rule["command"].as_str()) {
+            // terminal.clipboard.contribution.ts registers Paste Selection only on Linux.
+            if !cfg!(target_os = "linux") && os == "linux" && command == "workbench.action.terminal.pasteSelection" {
+                continue;
+            }
             // A `-id` rule removes a binding; it runs nothing.
             if !command.is_empty() && !command.starts_with('-') {
                 named.entry(command.to_string()).or_default().insert(os);
@@ -178,7 +180,8 @@ fn named_commands() -> BTreeMap<String, BTreeSet<&'static str>> {
 
 #[gpui::test]
 fn every_command_a_default_key_or_a_menu_names_is_registered(cx: &mut TestAppContext) {
-    let (_dir, workbench, cx) = workbench_with("command-coverage", &[], cx);
+    // Registering update actions requires the global AppState supplied by the update fixture.
+    let (workbench, cx) = super::update::tests::workbench(cx);
     // main.rs registers these after `Workbench::new`, for every window.
     workbench.update_in(cx, |workbench, window, cx| {
         workbench.register_update_actions(window, cx);
