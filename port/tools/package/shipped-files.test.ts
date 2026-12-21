@@ -48,8 +48,13 @@ test('the packaged product selects the offline theme even when the checkout has 
 	try {
 		const product = join(root, 'product.json');
 		const theme = { mode: 'builtin', folder: 'rscode-theme' };
-		writeFileSync(product, JSON.stringify({ extensionDistribution: { example: { 'rscode.theme': theme } } }));
+		const extensionDistribution = { example: { 'rscode.theme': theme } };
+		writeFileSync(product, JSON.stringify({ extensionDistribution }));
 		expect(ownBuiltins(product, root).filter(path => path.endsWith('rscode-theme'))).toHaveLength(1);
+		for (const key of ['builtInExtensions', 'portBuiltInExtensions']) {
+			writeFileSync(product, JSON.stringify({ extensionDistribution, [key]: [{ name: 'rscode.theme' }] }));
+			expect(() => ownBuiltins(product, root)).toThrow(/Duplicate or reserved built-in/);
+		}
 		writeFileSync(product, JSON.stringify({ extensionDistribution: {} }));
 		expect(ownBuiltins(product, root).filter(path => path.endsWith('rscode-theme'))).toHaveLength(0);
 	} finally {

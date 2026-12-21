@@ -55,13 +55,15 @@ export function portBuiltins(target: string): string[] {
 	return [...ownBuiltins(), ...fetchedBuiltins(target)];
 }
 
-export function ownBuiltins(product = join(import.meta.dir, '../../product.json'), extensionsDir = join(vscodeSrc, 'extensions')): string[] {
+export function ownBuiltins(packagedProduct?: string, extensionsDir = join(vscodeSrc, 'extensions')): string[] {
 	const root = join(import.meta.dir, '../../..');
 	const own = shippedBuiltins(join(root, 'port/extensions'));
+	const product = packagedProduct ?? join(root, 'port/product.json');
 	const rules = JSON.parse(readFileSync(product, 'utf8')).extensionDistribution ?? {};
 	if (!Object.keys(rules).length) return own;
 	const existing = [...own, ...shippedBuiltins(extensionsDir)];
-	const fetched = fetchedBuiltinNames(join(vscodeSrc, 'product.json'), product);
+	// buildProduct merges upstream builtInExtensions and portBuiltInExtensions into the same file.
+	const fetched = fetchedBuiltinNames(packagedProduct ?? join(vscodeSrc, 'product.json'), product);
 	return [...own, ...distributionBuiltins(join(root, 'extensions'), rules, existing, fetched)];
 }
 
