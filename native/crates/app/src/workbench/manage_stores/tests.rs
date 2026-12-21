@@ -606,13 +606,18 @@ fn a_static_store_requires_an_independent_key_before_probing(cx: &mut gpui::Test
 fn signed_theme_requires_separate_store_and_publisher_consent(cx: &mut gpui::TestAppContext) {
     let (fixture, workbench, cx) = workbench_on_stores("theme-store", json!([{"id":"open-vsx","enabled":false}]), cx);
     let (url, pin) = exthost::stores::test_support::serve_theme_registry("themes");
-    workbench.update_in(cx, |workbench, window, cx| drop(workbench.execute_command(MANAGE_STORES, Vec::new(), window, cx)));
+    workbench.update_in(cx, |workbench, window, cx| {
+        workbench.load_keybindings(crate::keybindings::default_keybindings(&[]), fixture.dir.join("keybindings.json"));
+        drop(workbench.execute_command(MANAGE_STORES, Vec::new(), window, cx));
+    });
     cx.run_until_parked();
     cx.simulate_modifiers_change(gpui::Modifiers::alt());
     cx.simulate_keystrokes("alt-enter");
     cx.simulate_modifiers_change(gpui::Modifiers::none());
+    assert_eq!(workbench.read_with(cx, |workbench, _| workbench.quick_inputs.current().unwrap().title.clone()).as_deref(), Some("Add Store"));
     for text in [&url, &pin] {
         cx.simulate_input(text);
+        assert_eq!(workbench.read_with(cx, |workbench, _| workbench.quick_inputs.current().unwrap().input_box.value.clone()), *text);
         cx.simulate_keystrokes("enter");
         cx.run_until_parked();
     }
