@@ -40,7 +40,7 @@ GitHub recorded over 27,000 downloads of [RSCode 1.151.0.4 packages](https://git
 
 ### CodeRabbit Review Sponsor
 
-<a href="https://www.coderabbit.ai/">
+<a href="https://coderabbit.link/artur-rok">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="port/assets/coderabbit-reverse-white.svg">
     <img src="port/assets/coderabbit-primary-black.svg" alt="CodeRabbit" width="220">
