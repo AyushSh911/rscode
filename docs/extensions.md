@@ -91,7 +91,7 @@ The signature is not upstream's scheme. Upstream checks a PKCS#7 signature chain
 
 ## Stores
 
-The setting `extensions.stores` (application scope, so a workspace cannot add a store) lists the stores beside the product's, each `{ id, name, type, url, enabled, verify }`. Its default, the product's stores, is Open VSX alone (`open-vsx`); `port/product.json` `extensionStores` holds the same list, and `the_product_stores_are_the_setting_default` keeps the two equal. `exthost/src/stores/mod.rs::Stores::from_settings` builds the stores:
+The setting `extensions.stores` (application scope, so a workspace cannot add a store) lists the stores beside the product's, each `{ id, name, type, url, enabled, verify }`. The defaults are Open VSX (`open-vsx`) and Zed Community (`zed-community`). `port/product.json` `extensionStores` holds the same list, and `the_product_stores_are_the_setting_default` keeps the two equal. `exthost/src/stores/mod.rs::Stores::from_settings` builds the stores:
 
 | Question | Answer | Where |
 |---|---|---|
@@ -120,11 +120,19 @@ The Extensions view searches every enabled store at once (`extensions_view.rs::l
 | Add Store... | The pick's button: a URL `is_store_url` accepts, probed in the background (`Stores::probe`), a name defaulting to the host, an id from the host, then a confirmation; a store that signs nothing joins with `verify: "none"` and the confirmation says the check is lost. | `add_store_event`, `new_store`, `confirm_store` |
 | settings.json | A store turned to `verify: "none"` by hand is announced by a warning notification. | `extension_management.rs::stores_changed` |
 
-Trusted publishers (`extensions.trustedPublishers`) are keyed by `GalleryExtension::publisher_trust_key`: a product or policy store's key is upstream's bare publisher; a store the user added prefixes the store's host (`<host[:port]>/<publisher>`, `Store::publisher_authority`), so a publisher name on one added store is never trusted on another. The trust dialog names that host (`split_trust_key`).
+Trusted publishers (`extensions.trustedPublishers`) are keyed by `GalleryExtension::publisher_trust_key`: Zed Community uses `github.com/<owner>`, other product and policy stores use upstream's bare publisher, and a store the user added prefixes the store's host (`<host[:port]>/<publisher>`, `Store::publisher_authority`), so a publisher name on one added store is never trusted on another. The trust dialog names that host (`split_trust_key`).
 
 ## Zed extensions
 
-Add a compatible registry through Extensions: Manage Stores... → Add Store... or in the application setting `extensions.stores`. Open VSX remains the only default. A Zed registry serves built packages with `extension.toml` at the archive root. The installer accepts up to 512 MiB of unpacked file data. A source repository by itself cannot supply the compiled grammars and extension code.
+Search for `@store:zed-community` in Extensions to browse the public theme catalog or install a theme from the command line with `--install-extension zed.catppuccin`. To turn it off, clear **Zed Community** in **Extensions: Manage Stores...**. The store uses a reviewed subset of [the community index](https://github.com/zed-industries/extensions). Each editor build includes one version per theme extension. Registry policies still replace the default list.
+
+The catalog search runs locally. Opening details can load a README from GitHub. On installation, `exthost/src/stores/zed/catalog.rs::package` fetches the manifest, license and themes from the author's pinned GitHub commit and verifies every SHA-256 digest before packaging. The editor uses no hosted Zed API. This catalog excludes executable code and compiled grammars.
+
+To refresh the snapshot, run `bun port/tools/extensions/zed-catalog.ts` with GitHub CLI access. Append theme IDs to add candidates. Review repository ownership, licenses, versions and file hashes in the diff. Run `port/tools/checks/cargo-test -p exthost public_catalog_live_packages --ignored` with network access to install each package into a temporary profile and check its theme contributions.
+
+### Additional registries
+
+Add a compatible registry through **Extensions: Manage Stores...** → **Add Store...** or in the application setting `extensions.stores`. A Zed registry serves built packages with `extension.toml` at the archive root. The installer accepts up to 512 MiB of unpacked file data. A source repository by itself cannot supply the compiled grammars and extension code.
 
 ```json
 {
