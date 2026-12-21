@@ -116,11 +116,26 @@ The Extensions view searches every enabled store at once (`extensions_view.rs::l
 | `@store:` | `@store:"<name>"` or `@store:<id>` narrows a search, the recommendations and an installed query to one enabled store; Filter > Store (shown with more than one enabled store) types it. | `Query::store`, `Workbench::parse_query`, `manage_stores.rs::register_store_searches` |
 | Installs | A row's Install button and dropdown pass its store (`extensions.install` with `[id, false, store]`); the manage menu passes the store of its row (`ExtensionsViewlet::menu_store`, cleared when the menu closes); Install Specific Version lists and installs from the row's store. | `install_dropdown`, `install_another_version` |
 | Extension page | More Info has `Store` (the name, `(disabled)` after a disabled one, or `removed`). | `extension_editor.rs` |
-| Extensions: Manage Stores... | `workbench.extensions.action.manageStores`, also in the view's `...` menu: a multi-select pick of every store, checked when enabled. Accepting writes only the difference from the product: a product store gets an entry only while it is off. A store the user added has Remove Store, after a dialog when extensions of this profile came from it. | `show_manage_stores`, `set_enabled`, `remove_store` |
+| Extensions: Manage Stores... | `workbench.extensions.action.manageStores`, also in the view's `...` menu: a multi-select pick of every store, checked when enabled. Use **Move Up** and **Move Down** to change priority. Accept to save the order and checked stores together. Escape discards pending changes. A store the user added has Remove Store, after a dialog when extensions of this profile came from it. | `show_manage_stores`, `set_enabled`, `remove_store` |
 | Add Store... | The pick's button: a URL `is_store_url` accepts, probed in the background (`Stores::probe`), a name defaulting to the host, an id from the host, then a confirmation; a store that signs nothing joins with `verify: "none"` and the confirmation says the check is lost. | `add_store_event`, `new_store`, `confirm_store` |
 | settings.json | A store turned to `verify: "none"` by hand is announced by a warning notification. | `extension_management.rs::stores_changed` |
 
 Trusted publishers (`extensions.trustedPublishers`) are keyed by `GalleryExtension::publisher_trust_key`: Zed Community uses `github.com/<owner>`, other product and policy stores use upstream's bare publisher, and a store the user added prefixes the store's host (`<host[:port]>/<publisher>`, `Store::publisher_authority`), so a publisher name on one added store is never trusted on another. The trust dialog names that host (`split_trust_key`).
+
+### Store priority
+
+In **Extensions: Manage Stores...**, move the preferred store to the top. For example, move **Zed Community** above **Open VSX** to ask it first when installing by ID. The first enabled store with the requested extension wins. Choosing Install on a particular search result uses that row’s store. Changing the order keeps installed extensions on their original update source.
+
+The default text search takes one result from each store in priority order, then repeats. Explicit sorting and the empty search still rank by their sort key. To set the same priority in settings.json, list every store in the desired order. Product entries can inherit all fields by specifying only their IDs. Omitted product stores precede the entries in the list.
+
+```json
+{
+  "extensions.stores": [
+    { "id": "zed-community" },
+    { "id": "open-vsx" }
+  ]
+}
+```
 
 ## Zed extensions
 

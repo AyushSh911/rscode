@@ -180,6 +180,76 @@ fn accept_manage_stores(workbench: &gpui::Entity<Workbench>, cx: &mut gpui::Visu
     cx.run_until_parked();
 }
 
+fn move_store(workbench: &gpui::Entity<Workbench>, cx: &mut gpui::VisualTestContext, name: &str, action: &str) {
+    workbench.update_in(cx, |workbench, window, cx| {
+        drop(workbench.with_current_quick_input(window, cx, |input| {
+            let item = &input.rows.iter().find(|row| row.item.label == name).unwrap().item;
+            let index = item.buttons.iter().position(|button| button.tooltip.as_deref() == Some(action)).expect("store priority button");
+            assert!(item.buttons[index].always_visible);
+            input.events.push(Event::TriggerItemButton(item.handle, index as i64, None));
+        }))
+    });
+    cx.run_until_parked();
+}
+
+/// Priority changes apply on acceptance, survive a later toggle and leave product URLs and verification inherited.
+#[gpui::test]
+fn product_store_priority_is_staged_and_survives_toggling(cx: &mut gpui::TestAppContext) {
+    let (_fixture, workbench, cx) = workbench_on_stores("priority", serde_json::Value::Null, cx);
+    let open = |cx: &mut gpui::VisualTestContext| {
+        workbench.update_in(cx, |workbench, window, cx| drop(workbench.execute_command(MANAGE_STORES, Vec::new(), window, cx)));
+        cx.run_until_parked();
+    };
+    open(cx);
+    workbench.update_in(cx, |workbench, window, cx| drop(workbench.with_current_quick_input(window, cx, |input| {
+        input.set_value("zed".into());
+        assert_eq!(input.order.len(), 1);
+    })));
+    move_store(&workbench, cx, "Zed Community", "Move Up");
+    workbench.update_in(cx, |workbench, window, cx| {
+        let input = workbench.quick_inputs.current().unwrap();
+        assert_eq!(input.order.len(), 2);
+        assert_eq!(input.rows[input.order[0]].item.label, "Zed Community");
+        assert_eq!(input.active_handles(), [input.rows[input.order[0]].item.handle]);
+        workbench.hide_quick_input_by_id(input.id, window, cx);
+    });
+    cx.run_until_parked();
+    assert!(stores_setting(&workbench, cx).is_null());
+    open(cx);
+    workbench.update_in(cx, |workbench, window, cx| drop(workbench.with_current_quick_input(window, cx, |input| input.set_selected_items(&[1]))));
+    move_store(&workbench, cx, "Open VSX", "Move Down");
+    workbench.update_in(cx, |workbench, window, cx| drop(workbench.with_current_quick_input(window, cx, |input| input.accept_from_ui())));
+    cx.run_until_parked();
+    assert_eq!(stores_setting(&workbench, cx), json!([{ "id": "zed-community" }, { "id": "open-vsx", "enabled": false }]));
+    accept_manage_stores(&workbench, cx, &[0, 1]);
+    assert_eq!(stores_setting(&workbench, cx), json!([{ "id": "zed-community" }, { "id": "open-vsx" }]));
+    workbench.read_with(cx, |workbench, _| {
+        let stores = workbench.configured_stores();
+        assert_eq!(stores.enabled().map(|store| store.id.as_str()).collect::<Vec<_>>(), ["zed-community", "open-vsx"]);
+    });
+}
+
+/// Both stores carry the same id. Search and an unqualified install follow the new order, an explicit source wins.
+#[gpui::test]
+fn store_priority_changes_search_and_install_resolution(cx: &mut gpui::TestAppContext) {
+    let mut settings = both(gallery(), gallery());
+    settings[1]["extra"] = json!("keep");
+    let (_fixture, workbench, cx) = workbench_on_stores("priority-install", settings.clone(), cx);
+    search(&workbench, cx, "toml");
+    assert_eq!(rows(&workbench, cx)[0].1, "Red Hat · Open VSX");
+    workbench.update_in(cx, |workbench, window, cx| drop(workbench.execute_command(MANAGE_STORES, Vec::new(), window, cx)));
+    cx.run_until_parked();
+    move_store(&workbench, cx, "Mirror", "Move Up");
+    workbench.update_in(cx, |workbench, window, cx| drop(workbench.with_current_quick_input(window, cx, |input| input.accept_from_ui())));
+    cx.run_until_parked();
+    settings.as_array_mut().unwrap().swap(0, 1);
+    assert_eq!(stores_setting(&workbench, cx), settings);
+    assert_eq!(rows(&workbench, cx)[0].1, "Red Hat · Mirror");
+    let stores = workbench.read_with(cx, |workbench, _| workbench.configured_stores());
+    assert_eq!(stores.installable_extension("redhat.toml", None, false, None).unwrap().store, "mirror");
+    assert_eq!(stores.installable_extension("redhat.toml", None, false, Some("open-vsx")).unwrap().store, "open-vsx");
+}
+
 /// Manage Stores lists every store, checked while enabled, with Remove Store only on a store the user added;
 /// accepting writes `enabled`, and the shown views query the stores again.
 #[gpui::test]
@@ -195,7 +265,7 @@ fn manage_stores_enables_the_checked_stores_and_the_views_follow(cx: &mut gpui::
         let rows: Vec<_> = input.order.iter().map(|row| (input.rows[*row].item.label.clone(), input.rows[*row].item.buttons.len())).collect();
         (input.title.clone(), input.custom_label.clone(), input.selected_handles(), rows)
     });
-    assert_eq!(shown, (Some("Manage Stores".into()), Some("Add Store...".into()), vec![0, 1], vec![("Open VSX".to_owned(), 0), ("Mirror".to_owned(), 1), ("Zed Community".to_owned(), 0)]));
+    assert_eq!(shown, (Some("Manage Stores".into()), Some("Add Store...".into()), vec![0, 1], vec![("Open VSX".to_owned(), 1), ("Mirror".to_owned(), 3), ("Zed Community".to_owned(), 1)]));
     workbench.update_in(cx, |workbench, window, cx| {
         drop(workbench.with_current_quick_input(window, cx, |input| {
             input.set_selected_items(&[0]);
