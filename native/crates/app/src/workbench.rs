@@ -1691,13 +1691,15 @@ impl Workbench {
             editor_action_items = self.editor_title_primary_actions(Some(actions_bar), foreground, &context, window, cx);
             editor_action_items.push(div().w(px(1.)).h(px(16.)).my(px(3.)).mx(px(4.)).bg(disabled).into_any_element());
         }
-        let mut layout_actions = vec![("layout", "Customize Layout...", "workbench.action.customizeLayout")];
-        layout_actions.extend(self.layout_toggles());
+        // One allocation sized for every entry: the optional always-on-top action, Customize Layout and the three toggles.
+        let mut layout_actions = Vec::with_capacity(5);
         // windowActions.ts `DisableWindowAlwaysOnTopAction` (1.150.0, #349285): the main window shows it, order -1, only
         // while it is on top.
         if host::is_always_on_top(window) {
-            layout_actions.insert(0, ("pinned", "Turn Off Always on Top", "workbench.action.disableWindowAlwaysOnTop"));
+            layout_actions.push(("pinned", "Turn Off Always on Top", "workbench.action.disableWindowAlwaysOnTop"));
         }
+        layout_actions.push(("layout", "Customize Layout...", "workbench.action.customizeLayout"));
+        layout_actions.extend(self.layout_toggles());
         // titlebarPart.ts `createActionToolBar`: the editor, layout and global actions are one toolbar, one tab stop.
         let mut actions = Vec::new();
         let global_context = (!compact).then(|| context.get_or_init(|| self.key_context(window)));
