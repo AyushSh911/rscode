@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test';
-import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -10,14 +10,21 @@ test('the tree has the asked folders and files, most of them ignored, in one com
 	const dir = mkdtempSync(join(tmpdir(), 'large-tree-test-'));
 	const tree = join(dir, 'tree');
 	const config = join(dir, 'gitconfig');
-	writeFileSync(config, '[commit]\n\tgpgsign = true\n[gpg]\n\tprogram = false\n');
+	const hooks = join(dir, 'hooks');
+	writeFileSync(config, `[commit]\n\tgpgsign = true\n[gpg]\n\tprogram = false\n[core]\n\thooksPath = ${hooks}\n`);
+	mkdirSync(hooks);
+	writeFileSync(join(hooks, 'pre-commit'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+	// CDPATH would lead a cd to this folder of the same name.
+	const elsewhere = join(dir, 'elsewhere');
+	mkdirSync(join(elsewhere, 'tree'), { recursive: true });
 	const run = (...command: string[]) => {
-		const { exitCode, stdout, stderr } = Bun.spawnSync(command, { cwd: dir, env: { ...process.env, GIT_CONFIG_GLOBAL: config } });
+		const { exitCode, stdout, stderr } = Bun.spawnSync(command, { cwd: dir, env: { ...process.env, GIT_CONFIG_GLOBAL: config, CDPATH: elsewhere } });
 		expect(stderr.toString()).toBe('');
 		expect(exitCode).toBe(0);
 		return stdout.toString();
 	};
-	run(join(import.meta.dir, 'large-tree'), tree, '1000', '5000');
+	run(join(import.meta.dir, 'large-tree'), 'tree', '1000', '5000');
+	expect(readdirSync(join(elsewhere, 'tree'))).toEqual([]);
 	const entries = readdirSync(tree, { recursive: true, withFileTypes: true }).filter(entry => !`${entry.parentPath}/${entry.name}`.startsWith(join(tree, '.git/')) && entry.name !== '.git');
 	const folders = entries.filter(entry => entry.isDirectory());
 	expect(folders.length + 1).toBe(1000);

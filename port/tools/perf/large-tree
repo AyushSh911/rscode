@@ -11,7 +11,7 @@ files=${3:-2200000}
   exit 1
 }
 mkdir "$tree"
-cd "$tree"
+CDPATH='' cd -- "$tree"
 git init -q
 echo node_modules >.gitignore
 
@@ -28,6 +28,6 @@ grow() {
 grow src $((folders / 100)) $((files / 100))
 grow node_modules $((folders - folders / 100 - 1)) $((files - files / 100 - 1))
 git add .gitignore src
-git -c user.name=bench -c user.email=bench@localhost -c commit.gpgsign=false commit -qm tree
+git -c user.name=bench -c user.email=bench@localhost -c commit.gpgsign=false -c core.hooksPath=/dev/null commit -qm tree
 # Without it the write-back of the new folders ran into the first launch of the bench, which showed no window in 60 s.
 sync

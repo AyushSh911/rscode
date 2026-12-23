@@ -54,10 +54,18 @@ def grow(members, listed):
         members |= children
 
 
-# The CPU time of the members that exited since the last scan and whose parent, no longer a member, did not wait for them.
+# The CPU time of the members that exited since the last scan without an ancestor that is still a member: the time of the
+# others is in that ancestor's, which waited for them or for their parent.
 def orphaned_cpu(before, after):
     pids = {pid for pid, _ in after}
-    return sum(cpu for key, (parent, cpu) in before.items() if key not in after and parent not in pids)
+    parents = {pid: parent for (pid, _), (parent, _) in before.items()}
+
+    def waited_for(parent):
+        while parent in parents and parent not in pids:
+            parent = parents[parent]
+        return parent in pids
+
+    return sum(cpu for key, (parent, cpu) in before.items() if key not in after and not waited_for(parent))
 
 
 def ready(samples, shown):
@@ -135,6 +143,8 @@ def selftest():
     # root waited for child, so its own time has it. Nobody of the tree waited for grandchild.
     assert orphaned_cpu({root: (1, 1.0), child: (10, 2.0)}, {root: (1, 3.0)}) == 0
     assert orphaned_cpu({root: (1, 1.0), grandchild: (1, 0.5)}, {root: (1, 1.0)}) == 0.5
+    # child waited for grandchild and root for child: root's own time has both.
+    assert orphaned_cpu({root: (1, 1.0), child: (10, 2.0), grandchild: (11, 3.0)}, {root: (1, 6.0)}) == 0
     # A full core until 1.0 s, then idle but for 0.1 s of work at 2.0 s: 2 s of quiet begin after that, not at 1.0 s.
     samples = [(tick * 0.05, min(tick * 0.05, 1) + min(max(tick * 0.05 - 2, 0), 0.1)) for tick in range(101)]
     quiet = ready(samples, 0.5)
