@@ -6,9 +6,10 @@
 set -euo pipefail
 cd "$(dirname "$0")/../../.."
 tag=$(shasum -a 256 port/tools/linux/Dockerfile | cut -c1-12)
+# To stderr: the command's stdout can be a result (docs/performance.md, "Run it on Linux").
 if ! docker image inspect "rscode-linux:$tag" >/dev/null 2>&1; then
-  docker build -q -t "rscode-linux:$tag" port/tools/linux
-  docker images rscode-linux --format '{{.Tag}}' | { grep -vx "$tag" || true; } | xargs -I{} docker rmi -f rscode-linux:{}
+  docker build -q -t "rscode-linux:$tag" port/tools/linux >&2
+  docker images rscode-linux --format '{{.Tag}}' | { grep -vx "$tag" || true; } | xargs -I{} docker rmi -f rscode-linux:{} >&2
 fi
 # The mirror and its upstream/ link's target (the Studio's reference checkout) sit at their Studio paths, so absolute
 # links such as out-exthost/node_modules resolve.
