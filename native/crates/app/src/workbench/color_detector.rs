@@ -42,6 +42,8 @@ pub(super) struct EditorColors {
     pub(super) colors: Vec<ColorData>,
     /// `DecoratorLimitReporter.limited`: `editor.colorDecoratorsLimit` when the model has more colors.
     pub(super) limited: Option<usize>,
+    /// `_timeoutTimer`: the next computation, which has not read the text yet.
+    timer: Option<Task<()>>,
     compute: Option<Task<()>>,
 }
 
@@ -94,12 +96,12 @@ impl Workbench {
     pub(super) fn color_detector_content_changed(&mut self, cx: &mut Context<Self>) {
         let Some(active) = self.editors.active() else { return };
         let model = active.model.clone();
-        let ids: Vec<u32> = self.color_detector.editors.iter().filter(|(_, detector)| detector.compute.is_none()).map(|(id, _)| *id).collect();
+        let ids: Vec<u32> = self.color_detector.editors.iter().filter(|(_, detector)| detector.timer.is_none()).map(|(id, _)| *id).collect();
         for model_id in ids {
             let Some(editor) = self.editors.editor_by_id(model_id) else { continue };
             if std::rc::Rc::ptr_eq(&editor.model, &model) && self.color_decorators_enabled(editor) {
                 let delay = self.color_detector.debounce.get(&self.color_debounce_key(editor));
-                self.begin_compute_colors(model_id, delay, cx);
+                self.compute_colors_after(delay, model_id, cx);
             }
         }
     }
@@ -110,10 +112,10 @@ impl Workbench {
         let Some(editor) = self.editors.editor_by_id(model_id) else { return };
         let enabled = self.color_decorators_enabled(editor);
         let detector = self.color_detector.editors.entry(model_id).or_default();
-        detector.compute = None;
+        (detector.timer, detector.compute) = (None, None);
         detector.limited = None;
         if enabled {
-            self.begin_compute_colors(model_id, Duration::ZERO, cx);
+            self.compute_colors_after(Duration::ZERO, model_id, cx);
         }
     }
 
@@ -126,17 +128,20 @@ impl Workbench {
         self.suggest_setting(editor, "editor.colorDecorators") != json!(false)
     }
 
-    fn begin_compute_colors(&mut self, model_id: u32, delay: Duration, cx: &mut Context<Self>) {
-        let compute = cx.spawn(async move |workbench, cx| {
+    fn compute_colors_after(&mut self, delay: Duration, model_id: u32, cx: &mut Context<Self>) {
+        let timer = cx.spawn(async move |workbench, cx| {
             cx.background_executor().timer(delay).await;
-            let Ok(pending) = workbench.update(cx, |workbench, cx| {
-                let editor = workbench.editors.editor_by_id(model_id)?;
-                Some((workbench.find_color_data(editor, cx), workbench.color_debounce_key(editor)))
-            }) else {
-                return;
-            };
-            let Some((pending, key)) = pending else { return };
-            let started = cx.background_executor().now();
+            let _ = workbench.update(cx, |workbench, cx| workbench.begin_compute_colors(model_id, cx));
+        });
+        self.color_detector.editors.entry(model_id).or_default().timer = Some(timer);
+    }
+
+    fn begin_compute_colors(&mut self, model_id: u32, cx: &mut Context<Self>) {
+        self.color_detector.editors.entry(model_id).or_default().timer = None;
+        let Some(editor) = self.editors.editor_by_id(model_id) else { return };
+        let (pending, key) = (self.find_color_data(editor, cx), self.color_debounce_key(editor));
+        let started = cx.background_executor().now();
+        let compute = cx.spawn(async move |workbench, cx| {
             let colors = pending.await.unwrap_or_default();
             let _ = workbench.update(cx, |workbench, cx| {
                 workbench.color_detector.debounce.update(&key, cx.background_executor().now() - started);

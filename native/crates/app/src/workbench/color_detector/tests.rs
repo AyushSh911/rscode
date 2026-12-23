@@ -96,5 +96,9 @@ fn the_delay_follows_the_providers_answer_time(cx: &mut TestAppContext) {
     cx.executor().advance_clock(answer_time - Duration::from_millis(1));
     assert!(!answer_colors(&receiver, Duration::ZERO, cx), "the answers took 3000ms, so the debounce is 3000ms, not RECOMPUTE_TIME");
     cx.executor().advance_clock(Duration::from_millis(1));
+    cx.run_until_parked();
+    workbench.update(cx, |workbench, cx| workbench.color_detector_content_changed(cx));
     assert!(answer_colors(&receiver, Duration::ZERO, cx));
+    cx.executor().advance_clock(answer_time);
+    assert!(answer_colors(&receiver, Duration::ZERO, cx), "an edit before the answer computes the colors again");
 }
