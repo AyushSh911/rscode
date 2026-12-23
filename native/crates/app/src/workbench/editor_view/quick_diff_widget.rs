@@ -732,7 +732,31 @@ mod tests {
             workbench.quick_diffs.entries.insert(("file".into(), file.clone()), entry);
             workbench.update_quick_diff(cx);
         });
+        cx.run_until_parked();
         (workbench, cx)
+    }
+
+    /// quickDiffModel.ts `_diffDelayer`: a diff waits 200 ms after the last edit; until then the changes move with the
+    /// text, and formatting the modified lines diffs the text as it is.
+    #[gpui::test]
+    fn an_edit_is_diffed_once_the_typing_rests(cx: &mut gpui::TestAppContext) {
+        let (workbench, cx) = quick_diff_window(cx, "rests", "one\nTWO\nthree", &[("", "one\ntwo\nthree", QuickDiffKind::Primary, "git.quickDiffProvider")]);
+        let lines = |changes: &[QuickDiffChange]| changes.iter().map(|change| (change.start, change.end)).collect::<Vec<_>>();
+        let drawn = |cx: &mut gpui::VisualTestContext| workbench.read_with(cx, |workbench, _| lines(workbench.quick_diff_changes(workbench.editors.active().unwrap())));
+        assert_eq!(drawn(cx), [(2, 2)]);
+        for text in ["ze", "ro\n"] {
+            workbench.update(cx, |workbench, cx| {
+                workbench.editors.active_mut().unwrap().type_text(text).unwrap();
+                workbench.update_quick_diff(cx);
+            });
+            cx.executor().advance_clock(std::time::Duration::from_millis(150));
+            cx.run_until_parked();
+        }
+        assert_eq!(drawn(cx), [(3, 3)], "the second edit started the wait again");
+        assert_eq!(workbench.read_with(cx, |workbench, _| lines(&workbench.quick_diff_line_changes(workbench.editors.active().unwrap()).unwrap())), [(1, 1), (3, 3)]);
+        cx.executor().advance_clock(std::time::Duration::from_millis(50));
+        cx.run_until_parked();
+        assert_eq!(drawn(cx), [(1, 1), (3, 3)]);
     }
 
     #[gpui::test]
