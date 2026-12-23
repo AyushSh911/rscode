@@ -728,7 +728,8 @@ mod tests {
                 quick_diffs.push(QuickDiff { id: id.into(), label: "Git".into(), kind, original: crate::diff_editor::Side { scheme, path } });
             }
             let generation = Some(workbench.quick_diffs.generation);
-            let entry = super::super::quick_diff::Entry { quick_diffs, generation, ..Default::default() };
+            let model = std::rc::Rc::downgrade(&workbench.editors.active().unwrap().model);
+            let entry = super::super::quick_diff::Entry { model, quick_diffs, generation, ..Default::default() };
             workbench.quick_diffs.entries.insert(("file".into(), file.clone()), entry);
             workbench.update_quick_diff(cx);
         });
@@ -757,6 +758,28 @@ mod tests {
         cx.executor().advance_clock(std::time::Duration::from_millis(50));
         cx.run_until_parked();
         assert_eq!(drawn(cx), [(1, 1), (3, 3)]);
+    }
+
+    /// quickDiffModelService: each text model has its own quick diff model, so a file that closed and opened again with
+    /// other text has none of the old marks, though an extension follows it and its version is 1 again.
+    #[gpui::test]
+    fn a_file_opened_again_has_no_marks_of_its_old_text(cx: &mut gpui::TestAppContext) {
+        let (workbench, cx) = quick_diff_window(cx, "again", "one\nTWO\nthree", &[("", "one\ntwo\nthree", QuickDiffKind::Primary, "git.quickDiffProvider")]);
+        let drawn = |cx: &mut gpui::VisualTestContext| workbench.read_with(cx, |workbench, _| workbench.quick_diff_changes(workbench.editors.active().unwrap()).len());
+        assert_eq!(drawn(cx), 1);
+        let file = workbench.read_with(cx, |workbench, _| workbench.editors.active().unwrap().document().path.clone());
+        workbench.update_in(cx, |workbench, window, cx| {
+            drop(workbench.handle_quick_diff_request("$createSourceControlDiffInformation", &[json!(3), exthost::scan::file_uri(&file)], cx));
+            drop(workbench.execute_command("workbench.action.closeActiveEditor", Vec::new(), window, cx));
+        });
+        cx.run_until_parked();
+        std::fs::write(&file, "one\ntwo\nthree").unwrap();
+        workbench.update_in(cx, |workbench, window, cx| {
+            assert!(workbench.editors.active().is_none());
+            workbench.open_file(file.clone(), true, window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(drawn(cx), 0);
     }
 
     #[gpui::test]

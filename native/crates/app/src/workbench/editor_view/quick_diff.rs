@@ -3,8 +3,10 @@
 //! the extensions' `registerQuickDiffProvider` ones of MainThreadQuickDiff); the diffs against them draw in the
 //! gutter, the overview ruler and the minimap.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::rc::{Rc, Weak};
 use std::time::Duration;
 
 use gpui::{Bounds, Context, Div, Rgba, Task, canvas, div, fill, point, prelude::*, px, size};
@@ -14,7 +16,7 @@ use super::EditorMetrics;
 use crate::commands::Outcome;
 use crate::diff_editor::Side;
 use crate::editor::folding::tracked;
-use crate::editor::{OpenEditor, Position};
+use crate::editor::{OpenEditor, Position, TextModel};
 use crate::workbench::Workbench;
 use crate::workbench::host_requests::uri_parts;
 use crate::workbench::transition::{Transition, next_frame, toggle};
@@ -94,6 +96,8 @@ pub struct QuickDiffChange {
 /// One modified model's quick diff model.
 #[derive(Default)]
 pub(super) struct Entry {
+    /// The text model the entry is of: a file that opens again gets a new quick diff model (quickDiffModelService).
+    pub(super) model: Weak<RefCell<TextModel>>,
     pub(super) quick_diffs: Vec<QuickDiff>,
     /// The quick diff generation the originals are for; a newer one asks again.
     pub(super) generation: Option<u64>,
@@ -122,7 +126,7 @@ impl Entry {
     fn asked_again(self, quick_diffs: Vec<QuickDiff>, generation: u64) -> Entry {
         let drawn = match self.quick_diffs == quick_diffs {
             true => Entry { pending: false, versions: Vec::new(), next: None, diffing: false, ..self },
-            false => Entry::default(),
+            false => Entry { model: self.model, ..Entry::default() },
         };
         Entry { quick_diffs, generation: Some(generation), ..drawn }
     }
@@ -480,8 +484,12 @@ impl Workbench {
 
     fn update_quick_diff_of(&mut self, key: (String, PathBuf), cx: &mut Context<Self>) {
         let generation = self.quick_diffs.generation;
+        let entry = self.quick_diffs.entries.entry(key.clone()).or_default();
+        if let Some(model) = self.editors.model(&key.0, &key.1).map(|editor| Rc::downgrade(&editor.model)).filter(|model| !entry.model.ptr_eq(model)) {
+            *entry = Entry { model, ..Entry::default() };
+        }
         self.move_quick_diff_changes(&key);
-        let entry = &*self.quick_diffs.entries.entry(key.clone()).or_default();
+        let entry = &self.quick_diffs.entries[&key];
         if entry.pending {
             return;
         }
@@ -515,7 +523,9 @@ impl Workbench {
     }
 
     fn quick_diff_computed(&mut self, key: &(String, PathBuf), diffed: Diffed, cx: &mut Context<Self>) {
-        let Some(entry) = self.quick_diffs.entries.get_mut(key) else { return };
+        // Not the text of a model that closed meanwhile; the next one of the file starts over.
+        let Some(model) = self.editors.model(&key.0, &key.1).map(|editor| Rc::downgrade(&editor.model)) else { return };
+        let Some(entry) = self.quick_diffs.entries.get_mut(key).filter(|entry| entry.model.ptr_eq(&model)) else { return };
         let modified_version = *diffed.versions.last().expect("the modified model's version");
         let old_changes = std::mem::replace(&mut entry.changes, diffed.changes);
         (entry.all_changes, entry.ends, entry.versions) = (diffed.all_changes, diffed.ends, diffed.versions);
@@ -524,10 +534,8 @@ impl Workbench {
         self.move_quick_diff_changes(key);
         self.send_diff_information();
         self.follow_quick_diff_widget(Some(old_changes), cx);
-        match self.editors.model(&key.0, &key.1).map(|model| model.model_id) {
-            Some(model_id) => self.notify_editor_parts(Some(model_id), cx),
-            None => cx.notify(),
-        }
+        let model_id = self.editors.model(&key.0, &key.1).map(|model| model.model_id);
+        self.notify_editor_parts(model_id, cx);
     }
 
     /// Moves the drawn changes with the edits since they were found, as the decorations of quickDiffDecorator.ts move.
