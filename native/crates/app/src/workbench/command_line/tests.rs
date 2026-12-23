@@ -152,6 +152,29 @@ fn startup_continues_after_a_failed_window_and_returns_the_files_window_for_focu
 }
 
 #[test]
+fn a_failed_files_window_releases_the_waiting_command_line() {
+    let dir = std::env::temp_dir().join(format!("code-gpui-cli-wait-{}", std::process::id()));
+    for folder in ["a", "b"] {
+        std::fs::create_dir_all(dir.join(folder)).unwrap();
+    }
+    let marker = dir.join("marker");
+    let marker_kept = |fails: usize| {
+        std::fs::write(&marker, "").unwrap();
+        let requests = crate::startup_requests(command_line(&["a", "b", "file.txt", "--wait", "--waitMarkerFilePath", &marker.to_string_lossy()], &dir), crate::WindowRequest::default());
+        let mut attempts = 0;
+        crate::open_startup_windows(requests, |_| {
+            attempts += 1;
+            anyhow::ensure!(attempts != fails, "workspace storage unavailable");
+            Ok(())
+        });
+        marker.exists()
+    };
+    assert!(!marker_kept(1), "no window waits for the files");
+    assert!(marker_kept(2), "the first window still waits for its files");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn add_without_a_window_opens_a_directory_with_a_workspace_extension_as_a_folder() {
     let dir = std::env::temp_dir().join(format!("code-gpui-cli-extension-{}", std::process::id()));
     let folder = dir.join("a.code-workspace");

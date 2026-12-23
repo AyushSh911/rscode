@@ -449,6 +449,7 @@ fn open_startup_windows<T>(requests: impl Iterator<Item = WindowRequest>, mut op
     let mut files_window = None;
     for request in requests {
         let has_files = !request.files.is_empty();
+        let wait_marker = request.files.wait_marker.clone();
         match open(request) {
             Ok(handle) => {
                 opened += 1;
@@ -456,7 +457,13 @@ fn open_startup_windows<T>(requests: impl Iterator<Item = WindowRequest>, mut op
                     files_window = Some(handle);
                 }
             }
-            Err(error) => eprintln!("[windows] opening a window: {error:#}"),
+            Err(error) => {
+                eprintln!("[windows] opening a window: {error:#}");
+                // No window owns the marker, and `code --wait` waits for its deletion while another window keeps the app open.
+                if let Some(marker) = wait_marker {
+                    let _ = std::fs::remove_file(marker);
+                }
+            }
         }
     }
     // Only the first request can have files. A lone successful window already has focus.
