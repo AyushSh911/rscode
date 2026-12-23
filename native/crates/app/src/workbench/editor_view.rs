@@ -2381,12 +2381,11 @@ impl Workbench {
         };
         // currentLineHighlight.css: high contrast draws the exact border 1px wide.
         let line_border_width = if self.theme.kind.is_high_contrast() { 1. } else { 2. };
-        // editorOptions.ts: overtype input mode draws `overtypeCursorStyle`, else `cursorStyle`; only block and line are drawn.
+        // editorOptions.ts: overtype input mode draws `overtypeCursorStyle`, else `cursorStyle`.
         let cursor_style = match (self.overtype, editor.cursor_style_override) {
-            (false, Some(style)) => json!(style),
-            (overtype, _) => json!(self.editor_option(editor, if overtype { &OVERTYPE_CURSOR_STYLE } else { &CURSOR_STYLE })),
+            (false, Some(style)) => style,
+            (overtype, _) => self.editor_option(editor, if overtype { &OVERTYPE_CURSOR_STYLE } else { &CURSOR_STYLE }),
         };
-        let block_cursor = cursor_style == json!("block");
         let cursor_background = self.theme.color("editorCursor.background");
         // outputView.ts `OutputEditor.getConfigurationOverrides`: renderLineHighlight none.
         // cellEditorOptions.ts: renderLineHighlightOnlyWhenFocus.
@@ -2719,8 +2718,6 @@ impl Workbench {
                 }
                 for (cursor_index, selection) in selections.iter().enumerate().filter(|(cursor_index, _)| cursor_look.is_some() && editor.head_view_line(*cursor_index) == view_line) {
                     let look = cursor_look.expect("filtered above");
-                    // viewCursors.css `.cursor-expand`: scaleY about the line's middle.
-                    let (top, height) = (metrics.line_height * (1. - look.scale_y) / 2., metrics.line_height * look.scale_y);
                     let color = match (selections.len(), cursor_index) {
                         (1, _) => colors.cursor,
                         (_, 0) => colors.primary_cursor,
@@ -2731,41 +2728,31 @@ impl Workbench {
                         continue;
                     }
                     let x = layout.cursor_x(selection.head.column, editor.drawn_past_injections(cursor_index)) * char_width;
-                    if block_cursor {
-                        // viewCursor.ts block: one char wide (a tab too), the char under it in `editorCursor.background`,
-                        // else the caret color's opposite (viewCursors.ts).
+                    let shape = cursor_shape(cursor_style, x, metrics.line_height, || {
+                        // viewCursor.ts: the other styles are one char wide (a tab too).
                         let cluster = layout.cluster_bounds(selection.head.column);
-                        let (under, cluster_width) = if cluster.is_empty() {
-                            (String::new(), char_width)
-                        } else {
-                            let chars: String = text.chars().skip(cluster.start).take(cluster.len()).filter(|ch| *ch != '\t').collect();
-                            let width = if chars.is_empty() {
-                                char_width
-                            } else {
-                                ((layout.text_x_at(cluster.end) - layout.text_x_at(cluster.start)) * char_width).max(char_width * 0.5)
-                            };
-                            (chars, width)
-                        };
-                        let text_color = cursor_background.unwrap_or(gpui::Rgba { r: 1. - color.r, g: 1. - color.g, b: 1. - color.b, a: color.a });
-                        if let Some(frame) = &glide {
-                            let under = (!under.is_empty()).then(|| (gpui::SharedString::from(under.clone()), text_color));
-                            content = content.child(cursor_glide::cursor_place(frame, cursor_index, color, under, x, top, cluster_width, height));
-                            if frame.gliding {
-                                continue;
-                            }
+                        if cluster.is_empty() {
+                            return (String::new(), char_width);
                         }
-                        content = content.child(div().absolute().top(px(top)).left(px(x)).w(px(cluster_width)).h(px(height)).opacity(look.opacity).bg(color).text_color(text_color).child(under));
-                        continue;
-                    }
-                    // viewCursor.ts: a 2px cursor sits 1px left, between the chars.
-                    let left = if x >= 1. { x - 1. } else { x };
+                        let chars: String = text.chars().skip(cluster.start).take(cluster.len()).filter(|ch| *ch != '\t').collect();
+                        let width = if chars.is_empty() { char_width } else { ((layout.text_x_at(cluster.end) - layout.text_x_at(cluster.start)) * char_width).max(char_width * 0.5) };
+                        (chars, width)
+                    });
+                    // viewCursors.css `.cursor-expand`: scaleY about the cursor's middle.
+                    let (top, height) = (shape.top + shape.height * (1. - look.scale_y) / 2., shape.height * look.scale_y);
+                    // viewCursors.ts: a block shows the char under it in `editorCursor.background`, else the caret color's opposite.
+                    let text_color = cursor_background.unwrap_or(gpui::Rgba { r: 1. - color.r, g: 1. - color.g, b: 1. - color.b, a: color.a });
+                    let under = shape.under.filter(|under| !under.is_empty());
                     if let Some(frame) = &glide {
-                        content = content.child(cursor_glide::cursor_place(frame, cursor_index, color, None, left, top, 2., height));
+                        let under = under.clone().map(|under| (gpui::SharedString::from(under), text_color));
+                        content = content.child(cursor_glide::cursor_place(frame, cursor_index, color, under, shape.outline, shape.left, top, shape.width, height));
                         if frame.gliding {
                             continue;
                         }
                     }
-                    content = content.child(div().absolute().top(px(top)).left(px(left)).w(px(2.)).h(px(height)).opacity(look.opacity).bg(color));
+                    let cursor = div().absolute().top(px(top)).left(px(shape.left)).w(px(shape.width)).h(px(height)).opacity(look.opacity);
+                    // viewCursors.css `.cursor-block-outline-style`: a 1px border, no background.
+                    content = content.child(if shape.outline { cursor.border_1().border_color(color) } else { cursor.bg(color).text_color(text_color).children(under) });
                 }
                 if let Some(target) = self.text_drag.as_ref().and_then(|drag| drag.target).or(self.drop_target()).filter(|target| target.line == index) {
                     content = content.child(self.drop_target_marker(layout.x(target.column) * char_width));
@@ -3725,6 +3712,37 @@ pub(super) enum LineNumbers {
     Interval,
 }
 
+/// A cursor's box in its row, before `.cursor-expand` scales it.
+#[derive(Debug, PartialEq)]
+struct CursorShape {
+    left: f32,
+    top: f32,
+    width: f32,
+    height: f32,
+    /// The char a block cursor shows.
+    under: Option<String>,
+    outline: bool,
+}
+
+/// viewCursor.ts `_prepareRender` and viewCursors.css for each `editor.cursorStyle`, the cursor at `x` in a row
+/// `line_height` tall; `char_under` gives the char at the cursor and its width.
+fn cursor_shape(style: &str, x: f32, line_height: f32, char_under: impl FnOnce() -> (String, f32)) -> CursorShape {
+    if matches!(style, "line" | "line-thin") {
+        let width = if style == "line" { 2. } else { 1. };
+        // A 2px cursor sits 1px left, between the chars.
+        let left = if width >= 2. && x >= 1. { x - 1. } else { x };
+        return CursorShape { left, top: 0., width, height: line_height, under: None, outline: false };
+    }
+    let (under, width) = char_under();
+    // Underline cursors are 2px tall at the line's bottom (`.cursor-underline-style`), the thin one's border 1px.
+    let (top, height) = match style {
+        "underline" => (line_height - 2., 2.),
+        "underline-thin" => (line_height - 1., 1.),
+        _ => (0., line_height),
+    };
+    CursorShape { left: x, top, width, height, under: (style == "block").then_some(under), outline: style == "block-outline" }
+}
+
 /// A comment's reply or edit editor (simpleCommentEditor.ts).
 fn is_comment_input(editor: &OpenEditor) -> bool {
     editor.document().scheme == super::comments::INPUT_SCHEME
@@ -4199,7 +4217,7 @@ mod tests {
     use gpui::{TestAppContext, VisualTestContext};
     use serde_json::json;
 
-    use super::{Corner, Cursor, LineNumbers, Reveal, SelectionCorners, line_number_label, selection_corners};
+    use super::{Corner, Cursor, LineNumbers, Reveal, SelectionCorners, cursor_shape, line_number_label, selection_corners};
     use crate::host_sync::HostSync;
     use crate::languages::Languages;
     use crate::theme::load_theme;
@@ -4213,6 +4231,26 @@ mod tests {
         assert_eq!(labels(LineNumbers::Relative, 2), "2 1 3 1 2 3 4 5 6 7 8 9");
         assert_eq!(labels(LineNumbers::Interval, 2), "  3       10  12");
         assert_eq!(labels(LineNumbers::Off, 2), "           ");
+    }
+
+    /// viewCursor.ts `_prepareRender` and viewCursors.css: each `editor.cursorStyle` has its own box (rscode#1635).
+    #[test]
+    fn each_cursor_style_draws_its_own_box() {
+        let shape = |style| cursor_shape(style, 14., 18., || ("x".to_owned(), 7.));
+        let boxes = |style| {
+            let shape = shape(style);
+            (shape.left, shape.top, shape.width, shape.height)
+        };
+        assert_eq!(boxes("line"), (13., 0., 2., 18.), "2px wide, 1px left between the chars");
+        assert_eq!(boxes("line-thin"), (14., 0., 1., 18.));
+        assert_eq!(boxes("block"), (14., 0., 7., 18.));
+        assert_eq!(boxes("block-outline"), (14., 0., 7., 18.));
+        assert_eq!(boxes("underline"), (14., 16., 7., 2.), "2px at the line's bottom, one char wide");
+        assert_eq!(boxes("underline-thin"), (14., 17., 7., 1.));
+        assert_eq!(shape("block").under.as_deref(), Some("x"), "only a block shows the char under it");
+        assert_eq!(shape("underline").under, None);
+        assert!(shape("block-outline").outline && !shape("block").outline);
+        assert_eq!(cursor_shape("line", 0., 18., || unreachable!()).left, 0., "a line cursor at x 0 stays at 0");
     }
 
     #[test]
