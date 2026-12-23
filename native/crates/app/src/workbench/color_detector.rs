@@ -145,14 +145,18 @@ impl Workbench {
             let colors = pending.await.unwrap_or_default();
             let _ = workbench.update(cx, |workbench, cx| {
                 workbench.color_detector.debounce.update(&key, cx.background_executor().now() - started);
-                let Some(detector) = workbench.color_detector.editors.get_mut(&model_id) else { return };
-                detector.compute = None;
+                if !workbench.color_detector.editors.contains_key(&model_id) {
+                    return;
+                }
                 workbench.update_color_decorators(model_id, colors);
                 workbench.refresh_language_status(cx);
                 workbench.notify_editor_parts(Some(model_id), cx);
             });
         });
-        self.color_detector.editors.entry(model_id).or_default().compute = Some(compute);
+        // `beginCompute` lets an earlier computation end: a provider slower than the typing still shows its colors.
+        if let Some(earlier) = self.color_detector.editors.entry(model_id).or_default().compute.replace(compute) {
+            earlier.detach();
+        }
     }
 
     /// The debounce's key: the model with the providers for it.

@@ -101,4 +101,18 @@ fn the_delay_follows_the_providers_answer_time(cx: &mut TestAppContext) {
     assert!(answer_colors(&receiver, Duration::ZERO, cx));
     cx.executor().advance_clock(answer_time);
     assert!(answer_colors(&receiver, Duration::ZERO, cx), "an edit before the answer computes the colors again");
+
+    let mut asked = Vec::new();
+    for _ in 0..2 {
+        workbench.update(cx, |workbench, cx| workbench.color_detector_content_changed(cx));
+        cx.executor().advance_clock(answer_time);
+        cx.run_until_parked();
+        asked.extend(receiver.try_iter().filter(|message| message.method == "$provideDocumentColors"));
+    }
+    assert_eq!(asked.len(), 2, "the second is asked before the first is answered");
+    let red = json!([{ "range": { "startLineNumber": 1, "startColumn": 1, "endLineNumber": 1, "endColumn": 4 }, "color": [1, 0, 0, 1] }]);
+    let _ = asked.remove(0).reply.expect("a call").send(Ok(red));
+    cx.run_until_parked();
+    let shown = workbench.read_with(cx, |workbench, _| workbench.color_detector.editors[&workbench.editors.active().unwrap().model_id].colors.len());
+    assert_eq!(shown, 1, "the first answer shows while the second is awaited");
 }
