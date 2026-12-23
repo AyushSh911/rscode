@@ -1723,3 +1723,25 @@ This adds a protocol to M31. Open VSX via upstream extensionGalleryService.ts an
 Upstream extensionsWorkbenchService.ts eventuallyCheckForUpdates checks all installed extensions immediately. A static store would download its whole signed index on launch and again for workspace recommendations. RSCode gives automatic lookups that can reach a static store a two-minute startup delay (app/src/workbench/extensions_view.rs::Workbench::registry_startup_delay). Keep source order for a local VSIX by deferring its whole lookup. Recheck the current configuration when the timer fires. Product tips need no network. A user search or manual update can query immediately.
 
 The command examples follow upstream extHostCommands.ts registerCommand. Zed's extension components provide a Wasmtime isolation reference. The RSCode interface has its own version and permissions.
+
+## VS Code's speed mechanisms and the algorithms behind them (rscode#1659, rscode#1660)
+
+What makes VS Code 1.151.0 fast is mostly that the UI thread does little: it draws the visible part, waits for the typing to rest before it asks for anything, and hands work over a whole document to a worker (editorWebWorker.ts). The port had most of the rules (features ask after a measured delay, `app/src/language_feature_debounce.rs`; no tokens for a too large file; the terminal's flow control, `app/src/terminal/flow_control.rs`; lists draw the rows in view), but still read whole documents on the UI thread in four places. These now run on the background executor, as upstream's worker does:
+
+- Word-based completions (`app/src/workbench/suggest_controller.rs::textual_suggest`, `$textualSuggest`): 0.9 ms of the UI thread is left for a 52,000-line file. As in suggest.ts `provideSuggestionItems`, the words are read only after the providers before them answered nothing.
+- Links (`app/src/link_computer.rs::compute_links`) and default colors (`app/src/default_document_colors.rs::compute_default_document_colors`).
+- Quick diff (`app/src/workbench/editor_view/quick_diff.rs`): one diff 200 ms after the last edit (quickDiffModel.ts `_diffDelayer`), where the port diffed on each keystroke, 6 ms for one changed line of 52,000 and 688 ms for 5,220 changed ones. Until the next diff the changes move with the edits, as quickDiffDecorator.ts's decorations do. Formatting the modified lines on save diffs the text as it is, as upstream's `getModifiedRanges` does.
+
+The same results with less work, each compared with the code before it on random input or on 52,000 lines of TypeScript and the 91,000 lines of the workbench's CSS. Medians on the loaded Studio, before and after in the same run:
+
+| Algorithm | Before | After | What changed |
+|---|---|---|---|
+| Find in file, "line" | 33.5 ms | 3.3 ms | a literal is searched with `regex`, which looks for its bytes many at a time (`app/src/editor/find/search.rs`) |
+| Links | 20.8 ms | 1.5 ms | a line without `://` is skipped before the state machine |
+| Default colors | 40.5 ms | 7.9 ms | the regex runs only at a `#` or at the name before a `(` |
+| Words of a document | 98.0 ms | 36.7 ms | `regex` instead of Oniguruma where both read the pattern alike; css keeps Oniguruma for its lookahead |
+| Diff of 840 lines, one changed | 15.0 ms | 1.9 ms | `diff/src/algorithms.rs::dynamic_programming` keeps two rows, not three matrices, and reads the clock once a row |
+| Completions, 10,000 items, first character | 5.8 ms | 2.1 ms | an item is cloned only when it matched, and a word without the characters is rejected before anything is allocated |
+| A branch switch, 30,000 files, 50 tabs | 54.5 ms | 3.9 ms | `app/src/workbench/text_files.rs` asks once which files are open |
+
+Left as they are: upstream batches storage writes every 100 ms, but one write takes 0.3 to 0.6 ms here; upstream caches the extension scan on disk, but a scan of the 97 built-in extensions takes 11 to 14 ms. The diff editor still diffs on the UI thread on each edit (`app/src/workbench/editor_view/diff_editor_view.rs`), where upstream's diffEditorViewModel.ts waits 200 ms and asks its worker.
