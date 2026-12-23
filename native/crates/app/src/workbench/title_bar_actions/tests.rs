@@ -256,11 +256,14 @@ fn a_double_click_on_the_title_bar_of_a_frameless_linux_window_maximizes_it(cx: 
 fn full_screen_hides_the_window_controls_and_disables_title_bar_drag(cx: &mut TestAppContext) {
     let (bar, cx) = title_bar_drag_region("code-gpui-title-bar-full-screen", true, cx);
     assert!(cx.debug_bounds("window-close").is_some());
+    let toolbar_end = |cx: &mut VisualTestContext| cx.debug_bounds("workbench.action.toggleAuxiliaryBar").expect("the last layout toggle").right();
+    let windowed = toolbar_end(cx);
     cx.update(|window, _| window.toggle_fullscreen());
     cx.run_until_parked();
     cx.update(|window, _| window.refresh());
     cx.run_until_parked();
     assert!(cx.debug_bounds("window-close").is_none());
+    assert_eq!(toolbar_end(cx) - windowed, px(138.), "the toolbar takes the room of the window controls");
     press(bar, 1, cx);
     drag_to(point(bar.x - px(20.), bar.y), cx);
     press(bar, 2, cx);
