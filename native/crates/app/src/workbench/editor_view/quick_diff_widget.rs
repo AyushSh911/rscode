@@ -760,6 +760,21 @@ mod tests {
         assert_eq!(drawn(cx), [(1, 1), (3, 3)]);
     }
 
+    #[gpui::test]
+    fn an_action_with_more_edits_than_the_log_holds_is_diffed_at_once(cx: &mut gpui::TestAppContext) {
+        let text = |changed: &str| format!("{}{changed}\n{}", "a\n".repeat(2200), "b\n".repeat(500));
+        let (workbench, cx) = quick_diff_window(cx, "log", &text("TWO"), &[("", &text("two"), QuickDiffKind::Primary, "git.quickDiffProvider")]);
+        let last = |cx: &mut gpui::VisualTestContext| workbench.read_with(cx, |workbench, _| workbench.quick_diff_changes(workbench.editors.active().unwrap()).last().map(|change| (change.start, change.end)));
+        assert_eq!(last(cx), Some((2201, 2201)));
+        workbench.update(cx, |workbench, cx| {
+            let every_other_line = (0..1100).map(|line| (Position::new(line * 2, 0), Position::new(line * 2 + 1, 0), String::new(), false)).collect();
+            workbench.editors.active_mut().unwrap().execute_edits(every_other_line, None, crate::editor::EditReason::Unknown("test")).unwrap();
+            workbench.update_quick_diff(cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(last(cx), Some((1101, 1101)));
+    }
+
     /// quickDiffModelService: each text model has its own quick diff model, so a file that closed and opened again with
     /// other text has none of the old marks, though an extension follows it and its version is 1 again.
     #[gpui::test]

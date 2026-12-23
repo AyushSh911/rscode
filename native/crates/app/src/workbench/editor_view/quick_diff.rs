@@ -543,7 +543,11 @@ impl Workbench {
         let (Some(entry), Some(editor)) = (self.quick_diffs.entries.get_mut(key), self.editors.model(&key.0, &key.1)) else { return };
         let model = editor.text_model();
         if entry.shown != model.version_id {
-            move_changes(&mut entry.changes, &mut entry.ends, model.edits_since(entry.shown).into_iter().flatten(), editor.document().lines.len());
+            match model.edits_since(entry.shown) {
+                Some(edits) => move_changes(&mut entry.changes, &mut entry.ends, edits, editor.document().lines.len()),
+                // The marks cannot follow, so the diff does not wait.
+                None => entry.versions.clear(),
+            }
             entry.shown = model.version_id;
         }
     }

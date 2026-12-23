@@ -956,7 +956,8 @@ impl TextModel {
 
     /// The replaces made since `version`, as (start, end, new end), or `None` when the log no longer reaches back.
     pub(crate) fn edits_since(&self, version: u32) -> Option<impl Iterator<Item = (Position, Position, Position)> + '_> {
-        let logged = version == self.version_id || self.edits.first().is_some_and(|(first, ..)| *first <= version);
+        // A full log can have lost the first edits of its oldest version: one action makes all its edits in one version.
+        let logged = version == self.version_id || self.edits.first().is_some_and(|(first, ..)| *first < version || *first == version && self.edits.len() < edit::MAX_LOGGED_EDITS);
         logged.then(|| self.edits.iter().filter(move |(edit_version, ..)| *edit_version >= version).map(|&(_, start, end, new_end, _)| (start, end, new_end)))
     }
 }
