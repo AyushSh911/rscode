@@ -97,6 +97,8 @@ pub(super) struct TextFiles {
     /// `pendingResolveSaveConflictMessages`: the conflict editor's help messages.
     pub conflict_messages: Vec<u64>,
     pub(super) watcher: Option<Watcher>,
+    /// workspaceWatcher.ts `watchedWorkspaces`: the folders with their excludes, by watch id.
+    pub(super) watched_folders: HashMap<(PathBuf, Vec<String>), u64>,
     /// editorService.ts `activeOutOfWorkspaceWatchers`, by watch id.
     pub(super) watched_files: HashMap<PathBuf, u64>,
     next_watch: u64,
@@ -935,29 +937,46 @@ impl Workbench {
     }
 
     /// `WorkspaceWatcher.watchWorkspace`: the folders recursively, minus `files.watcherExclude`; the changes reach
-    /// `files_changed`.
+    /// `files_changed`. Called again when the folders change (`onDidChangeWorkspaceFolders`), it keeps the watches of
+    /// the folders that stay: a large one takes seconds to watch again, and its changes are missed until then.
     pub fn start_file_watcher(&mut self, cx: &mut Context<Self>) {
+        if self.text_files.watcher.is_none() {
+            self.text_files.watcher = self.new_file_watcher(cx);
+        }
+        let Some(watcher) = &mut self.text_files.watcher else { return };
+        let folders = self.folder.as_ref().map(|tree| tree.workspace.folders.as_slice()).unwrap_or_default();
+        let requests = crate::extension_host_start::workspace_watches(folders, &self.settings.lock().unwrap());
+        // On the watcher's queue: a recursive watch walks every folder below its root before it returns, seconds in a
+        // large tree and forever in a mount that does not answer (rscode#848, rscode#1079). Ended ones first, so the
+        // old and the new watches of a tree do not count against inotify's limit together (rscode#1641).
+        self.text_files.watched_folders.retain(|request, id| {
+            let keep = requests.contains(request);
+            if !keep {
+                watcher.queue_unwatch(*id);
+            }
+            keep
+        });
+        for request in requests {
+            if !self.text_files.watched_folders.contains_key(&request) {
+                self.text_files.next_watch += 1;
+                watcher.queue_watch(self.text_files.next_watch, request.0.clone(), true, request.1.clone());
+                self.text_files.watched_folders.insert(request, self.text_files.next_watch);
+            }
+        }
+        self.watch_visible_file();
+    }
+
+    fn new_file_watcher(&self, cx: &mut Context<Self>) -> Option<Watcher> {
         let (sender, mut receiver) = mpsc::unbounded::<Vec<Change>>();
         let file_changes = self.file_changes.clone();
-        let mut watcher = match Watcher::new(move |changes| {
+        let watcher = Watcher::new(move |changes| {
             file_changes.publish(&changes);
             drop(sender.unbounded_send(changes));
-        }) {
-            Ok(watcher) => watcher,
-            Err(error) => return eprintln!("[File Watcher] {error}"),
-        };
+        })
+        .inspect_err(|error| eprintln!("[File Watcher] {error}"))
+        .ok()?;
         watcher.on_error(self.watch_errors.clone());
-        let folders = self.workspace().map(|workspace| workspace.folders.as_slice()).unwrap_or_default();
-        let watched = crate::extension_host_start::workspace_watches(folders, &self.settings.lock().unwrap());
-        // On the watcher's queue: a recursive watch walks every folder below its root before it returns, seconds in a
-        // large tree and forever in a mount that does not answer (rscode#848, rscode#1079).
-        for (folder, excludes) in watched {
-            self.text_files.next_watch += 1;
-            watcher.queue_watch(self.text_files.next_watch, folder, true, excludes);
-        }
         self.file_changes.set_workspace_watcher(&watcher);
-        self.text_files.watcher = Some(watcher);
-        self.watch_visible_file();
         cx.spawn(async move |workbench, cx| {
             while let Some(changes) = receiver.next().await {
                 if workbench.update(cx, |workbench, cx| workbench.files_changed(changes, cx)).is_err() {
@@ -966,6 +985,7 @@ impl Workbench {
             }
         })
         .detach();
+        Some(watcher)
     }
 
     /// editorService.ts `handleVisibleEditorsChange`: the visible file outside the folders is watched alone. A file is

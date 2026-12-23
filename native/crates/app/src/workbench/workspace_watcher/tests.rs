@@ -1,10 +1,11 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use config::registry::Registry;
 use config::service::Settings;
 use exthost::scan::scan_extension;
-use files::watcher::{RECURSIVE_WATCH_LIMIT, WatchError, WatchErrorKind};
+use files::watcher::{OnError, RECURSIVE_WATCH_LIMIT, WatchError, WatchErrorKind, Watcher};
 use gpui::{TestAppContext, VisualTestContext};
 use serde_json::json;
 
@@ -14,16 +15,20 @@ use crate::languages::Languages;
 use crate::notifications::{Priority, Severity};
 use crate::theme::load_theme;
 use crate::workbench::Workbench;
+use crate::workbench::workspace_editing::file_folder_to_add;
 
 const MESSAGE: &str = "Unable to watch for file changes. Please follow the instructions link to resolve this issue.";
 
 /// A window on `folder` with its file watcher started, as main.rs starts it before it restores the workspace state.
 fn open<'a>(folder: &Path, cx: &'a mut TestAppContext) -> (gpui::Entity<Workbench>, &'a mut VisualTestContext) {
+    open_workspace(config::workspace::Workspace::folder(folder.to_path_buf()), folder.join("user"), cx)
+}
+
+fn open_workspace(workspace: config::workspace::Workspace, user: PathBuf, cx: &mut TestAppContext) -> (gpui::Entity<Workbench>, &mut VisualTestContext) {
     let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
     let themes = scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap();
     let theme = load_theme(&[themes], "Dark Modern").unwrap();
-    let workspace = config::workspace::Workspace::folder(folder.to_path_buf());
-    let settings = Arc::new(Mutex::new(Settings::load(Registry::with_extensions(&[]), folder.join("user"), Some(workspace.clone()))));
+    let settings = Arc::new(Mutex::new(Settings::load(Registry::with_extensions(&[]), user, Some(workspace.clone()))));
     cx.add_window_view(|_, cx| {
         let mut workbench = Workbench::new(theme, app_root.clone(), Some(workspace), Languages::new(&[]), settings, HostSync::new(std::sync::mpsc::channel().0), cx);
         workbench.start_file_watcher(cx);
@@ -202,8 +207,6 @@ fn an_unexpected_watcher_error_offers_a_reload(cx: &mut TestAppContext) {
 #[gpui::test]
 fn a_folder_that_cannot_be_watched_ends_neither_the_window_nor_the_session(cx: &mut TestAppContext) {
     use std::os::unix::fs::PermissionsExt;
-    use std::path::PathBuf;
-    use std::time::Duration;
 
     let root = std::env::temp_dir().join(format!("code-gpui-watch-denied-{}", std::process::id()));
     let denied = root.join("denied");
@@ -262,4 +265,48 @@ fn a_folder_that_cannot_be_watched_ends_neither_the_window_nor_the_session(cx: &
     }
     assert_eq!(window_watches, Some(3), "the window's watcher goes on with every folder");
     assert!(seen, "the session gets the changes of the folder after the refused one");
+}
+
+/// workspaceWatcher.ts `onDidChangeWorkspaceFolders` and parcelWatcher.ts `doWatch`: a folder that is added or removed
+/// leaves the watches of the others alone (rscode#1641).
+#[gpui::test]
+fn a_folder_change_keeps_the_watches_of_the_other_folders(cx: &mut TestAppContext) {
+    let root = std::env::temp_dir().join(format!("code-gpui-folder-change-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    for folder in ["a/sub", "b"] {
+        std::fs::create_dir_all(root.join(folder)).unwrap();
+    }
+    let file = root.join("w.code-workspace");
+    std::fs::write(&file, r#"{ "folders": [{ "path": "a" }] }"#).unwrap();
+    let (workbench, cx) = open_workspace(config::workspace::Workspace::open(file), root.join("user"), cx);
+    // The watcher's thread wakes the window from outside the test scheduler.
+    cx.executor().allow_parking();
+    let watcher = |workbench: &Workbench| workbench.text_files.watcher.as_ref().map(Watcher::roots).unwrap();
+    // Only this watcher has it: another one would report to the window's handler.
+    let handler: OnError = Arc::new(|_: &_| {});
+    let before = workbench.read_with(cx, |workbench, _| {
+        workbench.text_files.watcher.as_ref().unwrap().on_error(handler.clone());
+        workbench.text_files.watched_folders.clone()
+    });
+    workbench.update_in(cx, |workbench, window, cx| {
+        workbench.update_workspace_folders(1, 0, vec![file_folder_to_add(root.join("b"), None)], false, window, cx).unwrap();
+        let mut watched = watcher(workbench);
+        watched.sort();
+        assert_eq!(watched, [root.join("a"), root.join("b")]);
+        workbench.update_workspace_folders(1, 1, Vec::new(), false, window, cx).unwrap();
+        assert_eq!(watcher(workbench), [root.join("a")]);
+    });
+    let (changes, reported) = std::sync::mpsc::channel();
+    let _subscription = workbench.read_with(cx, |workbench, _| {
+        let same = workbench.text_files.watcher.as_ref().unwrap().error_handler().is_some_and(|current| Arc::ptr_eq(&current, &handler));
+        assert!(same, "the folder change made another watcher");
+        assert_eq!(workbench.text_files.watched_folders, before, "the first folder was watched again");
+        workbench.file_changes.subscribe(move |batch| _ = changes.send(batch.to_vec()))
+    });
+    let written = root.join("a/sub/a.txt");
+    std::fs::write(&written, "x").unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let seen = std::iter::from_fn(|| reported.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())).ok()).any(|batch| batch.iter().any(|change| change.path == written));
+    std::fs::remove_dir_all(&root).unwrap();
+    assert!(seen, "the first folder still reports its changes");
 }
