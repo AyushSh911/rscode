@@ -160,7 +160,7 @@ impl Workbench {
 
     /// `_findColorData` with `ColorDataCollector`: every extension provider in reverse score order; the default
     /// provider with `editor.defaultColorDecorators` `always`, with `auto` only when none of them answered an array.
-    fn find_color_data(&self, editor: &OpenEditor, cx: &mut Context<Self>) -> oneshot::Receiver<Vec<ColorData>> {
+    fn find_color_data(&self, editor: &OpenEditor, cx: &Context<Self>) -> oneshot::Receiver<Vec<ColorData>> {
         let uri = editor.document().uri();
         let language = editor.document().language_id.clone();
         let candidate = Candidate { uri: &uri, language: &language };
@@ -169,7 +169,7 @@ impl Workbench {
         let enablement = enablement.as_str().unwrap_or("auto").to_owned();
         let lines = editor.document().lines.clone();
         let (sender, receiver) = oneshot::channel();
-        cx.spawn(async move |_, _| {
+        cx.background_spawn(async move {
             let mut colors = Vec::new();
             let mut found = false;
             if enablement == "always" {
