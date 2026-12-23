@@ -368,11 +368,12 @@ fn main() -> anyhow::Result<()> {
             open_window_or_log(restored_request(window), cx);
         }
         if opens_startup {
-            for request in startup {
-                if let Err(error) = open_window(request, cx) {
-                    eprintln!("{error:#}");
-                    std::process::exit(1);
-                }
+            let (opened, files_window) = open_startup_windows(startup, |request| open_window(request, cx));
+            if opened == 0 && cx.windows().is_empty() {
+                std::process::exit(1);
+            }
+            if let Some(handle) = files_window {
+                let _ = handle.update(cx, |_, window, _| window.activate_window());
             }
         }
         // app.ts `resolveShellEnvironment(..., notifyOnError: true)` once the first window opened: to the focused one.
@@ -440,6 +441,26 @@ pub(crate) struct WindowRequest {
     /// The title bar style of a window that loads again (`load_in_window`): the frame it was created with, though
     /// `window.titleBarStyle` changed meanwhile (title_bar_style.rs).
     pub native_title_bar: Option<bool>,
+}
+
+/// windowsMainService.ts `open`: focus the window with files after opening the other workspaces.
+fn open_startup_windows<T>(requests: impl Iterator<Item = WindowRequest>, mut open: impl FnMut(WindowRequest) -> anyhow::Result<T>) -> (usize, Option<T>) {
+    let mut opened = 0;
+    let mut files_window = None;
+    for request in requests {
+        let has_files = !request.files.is_empty();
+        match open(request) {
+            Ok(handle) => {
+                opened += 1;
+                if has_files {
+                    files_window = Some(handle);
+                }
+            }
+            Err(error) => eprintln!("[windows] opening a window: {error:#}"),
+        }
+    }
+    // Only the first request can have files. A lone successful window already has focus.
+    (opened, files_window.filter(|_| opened > 1))
 }
 
 /// windowsMainService.ts `open`: one window per workspace, with files and the wait marker on the first only.

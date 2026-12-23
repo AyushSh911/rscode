@@ -128,6 +128,30 @@ fn startup_opens_each_folder_and_sends_files_only_to_the_first_window() {
 }
 
 #[test]
+fn startup_continues_after_a_failed_window_and_returns_the_files_window_for_focus() {
+    let dir = std::env::temp_dir().join(format!("code-gpui-cli-focus-{}", std::process::id()));
+    for folder in ["a", "b", "c"] {
+        std::fs::create_dir_all(dir.join(folder)).unwrap();
+    }
+    let requests = crate::startup_requests(command_line(&["a", "b", "c", "file.txt"], &dir), crate::WindowRequest::default());
+    let mut attempts = 0;
+    let result = crate::open_startup_windows(requests, |_| {
+        attempts += 1;
+        if attempts == 2 {
+            anyhow::bail!("workspace storage unavailable");
+        }
+        Ok(attempts)
+    });
+    assert_eq!(attempts, 3);
+    assert_eq!(result, (2, Some(1)));
+
+    let requests = crate::startup_requests(command_line(&["a", "b"], &dir), crate::WindowRequest::default());
+    assert_eq!(crate::open_startup_windows(requests, |_| Ok(())), (2, None));
+    assert_eq!(crate::open_startup_windows(std::iter::once(crate::WindowRequest::default()), |_| Err::<(), _>(anyhow::anyhow!("storage unavailable"))), (0, None));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn add_without_a_window_opens_a_directory_with_a_workspace_extension_as_a_folder() {
     let dir = std::env::temp_dir().join(format!("code-gpui-cli-extension-{}", std::process::id()));
     let folder = dir.join("a.code-workspace");
