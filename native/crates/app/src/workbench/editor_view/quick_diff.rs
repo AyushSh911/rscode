@@ -106,6 +106,8 @@ pub(super) struct Entry {
     pub(super) diffing: bool,
     /// The modified version `changes` moved to with the edits.
     pub(super) shown: u32,
+    /// `decoration_ends` of each of `changes`, moved with them.
+    pub(super) ends: Vec<(Position, Position)>,
     /// `changes`: the primary and contributed changes and the secondary ones that differ from the primary's, sorted.
     pub(super) changes: Vec<QuickDiffChange>,
     /// `allChanges`: with the secondary changes the primary ones repeat, as the API sees them.
@@ -195,39 +197,51 @@ struct DiffTexts {
     options: diff::DiffOptions,
 }
 
+struct Diffed {
+    versions: Vec<u32>,
+    changes: Vec<QuickDiffChange>,
+    all_changes: Vec<QuickDiffChange>,
+    ends: Vec<(Position, Position)>,
+}
+
 impl DiffTexts {
-    /// The versions, then `compute_changes`.
-    fn diff(self) -> (Vec<u32>, Vec<QuickDiffChange>, Vec<QuickDiffChange>) {
+    fn diff(self) -> Diffed {
         let lines = |text: &str| -> Vec<String> { text.split('\n').map(str::to_owned).collect() };
         let originals: Vec<_> = self.originals.iter().map(|(kind, text)| (*kind, lines(text))).collect();
         let inputs: Vec<_> = originals.iter().map(|(kind, lines)| (*kind, lines.as_slice())).collect();
-        let (changes, all_changes) = compute_changes(&inputs, &lines(&self.modified), self.options);
-        (self.versions, changes, all_changes)
+        let modified = lines(&self.modified);
+        let (changes, all_changes) = compute_changes(&inputs, &modified, self.options);
+        let ends = changes.iter().map(|change| decoration_ends(change, &modified)).collect();
+        Diffed { versions: self.versions, changes, all_changes, ends }
     }
 }
 
-/// Moves changes with `edits` (start, end, new end) and keeps them on the model's lines; one that lost its lines keeps
-/// the line it is at.
-fn move_changes(changes: &mut [QuickDiffChange], edits: impl Iterator<Item = (Position, Position, Position)>, line_count: usize) {
+/// The range quickDiffDecorator.ts `onDidChange` decorates: the first char of the change's first and last line, and for a
+/// deletion the end of the line before it.
+fn decoration_ends(change: &QuickDiffChange, modified: &[String]) -> (Position, Position) {
+    match change.kind {
+        ChangeKind::Delete if change.start > 0 => [Position::new(change.start - 1, modified[change.start - 1].chars().count()); 2].into(),
+        _ => (Position::new(change.start.saturating_sub(1), 0), Position::new(change.end.saturating_sub(1), 0)),
+    }
+}
+
+/// Moves changes with `edits` (start, end, new end) as their decorations move, which grow when typed at
+/// (`AlwaysGrowsWhenTypingAtEdges`), and keeps them on the model's lines.
+fn move_changes(changes: &mut [QuickDiffChange], ends: &mut [(Position, Position)], edits: impl Iterator<Item = (Position, Position, Position)>, line_count: usize) {
     for (start, end, new_end) in edits {
-        let moved = |line: usize, sticks_to_previous: bool| tracked(Position::new(line - 1, 0), start, end, new_end, sticks_to_previous).line + 1;
-        for change in changes.iter_mut() {
-            change.modified = match change.kind {
-                ChangeKind::Delete => diff::LineRange { start: moved(change.modified.start, false), end: moved(change.modified.start, false) },
-                _ => diff::LineRange { start: moved(change.modified.start, false), end: moved(change.modified.end, true) },
-            };
+        for (first, last) in ends.iter_mut() {
+            *first = tracked(*first, start, end, new_end, true);
+            *last = tracked(*last, start, end, new_end, false).max(*first);
         }
     }
-    for change in changes {
-        let modified = &mut change.modified;
-        if change.kind == ChangeKind::Delete {
-            modified.start = modified.start.min(line_count + 1);
-            modified.end = modified.start;
-            change.start = modified.start - 1;
-        } else {
-            modified.start = modified.start.min(line_count);
-            modified.end = modified.end.clamp(modified.start + 1, line_count + 1);
-            (change.start, change.end) = (modified.start, modified.end - 1);
+    for (change, (first, last)) in changes.iter_mut().zip(ends) {
+        let line = (first.line + 1).min(line_count);
+        if change.kind != ChangeKind::Delete {
+            (change.start, change.end) = (line, (last.line + 1).clamp(line, line_count));
+            change.modified = diff::LineRange { start: change.start, end: change.end + 1 };
+        } else if change.start > 0 {
+            change.start = line;
+            change.modified = diff::LineRange { start: line + 1, end: line + 1 };
         }
     }
 }
@@ -482,24 +496,26 @@ impl Workbench {
                 texts
             });
             let Ok(Some(texts)) = texts else { return };
-            let (versions, changes, all_changes) = cx.background_spawn(async move { texts.diff() }).await;
-            let _ = workbench.update(cx, |workbench, cx| workbench.quick_diff_computed(&key, versions, changes, all_changes, cx));
+            let diffed = cx.background_spawn(async move { texts.diff() }).await;
+            let _ = workbench.update(cx, |workbench, cx| workbench.quick_diff_computed(&key, diffed, cx));
         });
         entry.next = Some((versions, task));
     }
 
-    fn quick_diff_computed(&mut self, key: &(String, PathBuf), versions: Vec<u32>, changes: Vec<QuickDiffChange>, all_changes: Vec<QuickDiffChange>, cx: &mut Context<Self>) {
+    fn quick_diff_computed(&mut self, key: &(String, PathBuf), diffed: Diffed, cx: &mut Context<Self>) {
         let Some(entry) = self.quick_diffs.entries.get_mut(key) else { return };
-        let modified_version = *versions.last().expect("the modified model's version");
-        let old_changes = std::mem::replace(&mut entry.changes, changes);
-        entry.all_changes = all_changes;
-        entry.versions = versions;
+        let modified_version = *diffed.versions.last().expect("the modified model's version");
+        let old_changes = std::mem::replace(&mut entry.changes, diffed.changes);
+        (entry.all_changes, entry.ends, entry.versions) = (diffed.all_changes, diffed.ends, diffed.versions);
         (entry.changes_version, entry.shown) = (modified_version, modified_version);
         (entry.diffing, entry.next) = (false, None);
         self.move_quick_diff_changes(key);
         self.send_diff_information();
         self.follow_quick_diff_widget(Some(old_changes), cx);
-        cx.notify();
+        match self.editors.model(&key.0, &key.1).map(|model| model.model_id) {
+            Some(model_id) => self.notify_editor_parts(Some(model_id), cx),
+            None => cx.notify(),
+        }
     }
 
     /// Moves the drawn changes with the edits since they were found, as the decorations of quickDiffDecorator.ts move.
@@ -507,7 +523,7 @@ impl Workbench {
         let (Some(entry), Some(editor)) = (self.quick_diffs.entries.get_mut(key), self.editors.model(&key.0, &key.1)) else { return };
         let model = editor.text_model();
         if entry.shown != model.version_id {
-            move_changes(&mut entry.changes, model.edits_since(entry.shown).into_iter().flatten(), editor.document().lines.len());
+            move_changes(&mut entry.changes, &mut entry.ends, model.edits_since(entry.shown).into_iter().flatten(), editor.document().lines.len());
             entry.shown = model.version_id;
         }
     }
@@ -609,7 +625,7 @@ impl Workbench {
         let entry = self.quick_diff_entry(editor).filter(|entry| !entry.quick_diffs.is_empty())?;
         let texts = self.quick_diff_texts(&(editor.document().scheme.clone(), editor.document().path.clone()));
         Some(match texts.filter(|texts| texts.versions != entry.versions) {
-            Some(texts) => texts.diff().1,
+            Some(texts) => texts.diff().changes,
             None => entry.changes.clone(),
         })
     }
@@ -977,16 +993,21 @@ mod tests {
         let changes = [change(ChangeKind::Delete, (0, 0), (1, 1), 0, (1, 1)), change(ChangeKind::Modify, (3, 4), (4, 5), 0, (3, 5)), change(ChangeKind::Delete, (6, 0), (8, 9), 0, (7, 7))];
         let moved = |edits: &[((usize, usize), (usize, usize), (usize, usize))], line_count: usize| {
             let mut changes = changes;
+            let mut ends = changes.map(|change| decoration_ends(&change, &lines("abc\nabc\nabc\nabc\nabc\nabc\nabc\nabc")));
             let at = |(line, column)| Position::new(line, column);
-            move_changes(&mut changes, edits.iter().map(|&(start, end, new_end)| (at(start), at(end), at(new_end))), line_count);
+            move_changes(&mut changes, &mut ends, edits.iter().map(|&(start, end, new_end)| (at(start), at(end), at(new_end))), line_count);
             changes.map(|change| (change.start, change.end, change.modified.start, change.modified.end))
         };
         let still = [(0, 0, 1, 1), (3, 4, 3, 5), (6, 0, 7, 7)];
         assert_eq!(moved(&[], 8), still);
         assert_eq!(moved(&[((3, 2), (3, 2), (3, 3))], 8), still, "a typed char moves no line");
-        assert_eq!(moved(&[((3, 2), (3, 2), (4, 0))], 9), [(0, 0, 1, 1), (3, 5, 3, 6), (7, 0, 8, 8)], "Enter inside a change grows it");
+        assert_eq!(moved(&[((2, 2), (2, 2), (3, 0))], 9), [(0, 0, 1, 1), (3, 5, 3, 6), (7, 0, 8, 8)], "Enter inside a change grows it");
+        assert_eq!(moved(&[((2, 0), (2, 0), (3, 0))], 9), [(0, 0, 1, 1), (3, 5, 3, 6), (7, 0, 8, 8)], "a line typed at its start grows it");
+        assert_eq!(moved(&[((6, 0), (6, 0), (7, 0))], 9), still, "a line typed after a deletion leaves it at the line before");
+        assert_eq!(moved(&[((5, 3), (5, 3), (6, 0))], 9), still, "so does Enter at the end of that line");
+        assert_eq!(moved(&[((5, 1), (5, 1), (6, 0))], 9), [(0, 0, 1, 1), (3, 4, 3, 5), (7, 0, 8, 8)], "Enter inside that line moves it");
         assert_eq!(moved(&[((1, 0), (1, 0), (3, 0))], 10), [(0, 0, 1, 1), (5, 6, 5, 7), (8, 0, 9, 9)], "two lines above move those below");
-        assert_eq!(moved(&[((0, 0), (7, 0), (0, 0))], 1), [(0, 0, 1, 1), (1, 1, 1, 2), (0, 0, 1, 1)], "deleted lines leave their changes on a line that exists");
+        assert_eq!(moved(&[((0, 0), (7, 0), (0, 0))], 1), [(0, 0, 1, 1), (1, 1, 1, 2), (1, 0, 2, 2)], "deleted lines leave their changes on a line that exists");
         assert_eq!(moved(&[], 2), [(0, 0, 1, 1), (2, 2, 2, 3), (2, 0, 3, 3)], "a model replaced without its edits");
     }
 
