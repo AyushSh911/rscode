@@ -80,7 +80,7 @@ port/tools/perf/bench' > run.tsv
 ```
 
 - VS Code needs `libnss3`, which the image does not have, and the two Chromium flags, because the container runs as root with 64 MiB of `/dev/shm`.
-- `watches` is the inotify watches the app holds at the end of a run and `max_user_watches` the kernel's limit. Every process of one user shares the limit, those of other containers too. With fewer watches than folders an app hit the limit or was still adding them, so its times do not compare.
+- `watches` is the inotify watches the app holds at the end of a run and `max_user_watches` the kernel's limit. Every process of one user shares the limit, those of other containers too. With fewer watches than folders an app hit the limit or was still adding them: raise `IDLE_FROM` or wait for a quieter machine before you compare.
 - Without counts, `port/tools/perf/large-tree` makes the tree of rscode#848: 225,157 folders and 2.2 million files. It needs a limit above twice its folders (`fs.inotify.max_user_watches`), which a container cannot raise.
 - The budgets above are macOS's. Linux has none, so `port/tools/perf/bench-check.ts` does not apply.
 
