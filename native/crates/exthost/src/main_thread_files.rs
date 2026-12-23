@@ -50,7 +50,7 @@ pub struct MainThreadFiles {
     watcher: Option<Watcher>,
     /// The window's workspace changes (`FileChanges`), forwarded as uncorrelated `file` events.
     workspace_changes: FileChangesSubscription,
-    /// Requests that reused the workspace stream, retained until `$unwatch` across coverage changes.
+    /// Flat requests, which reuse the workspace stream while it covers them, retained until `$unwatch`.
     reused: HashMap<u64, WorkspaceFileWatch>,
     /// Correlated extension watchers and `vscode-userdata` watchers each get their own, so their events carry the
     /// session and the scheme.
@@ -315,10 +315,14 @@ fn watch(fs: &mut Providers, watch_session: u64, uri: &Value, options: &Value, c
         if let Err(err) = watched {
             eprintln!("[File Watcher] {}: {err}", path.display());
         }
-    } else if !recursive && excludes.is_empty() && main_thread.workspace_changes.covers_flat(&path) {
+    } else if !recursive && excludes.is_empty() {
         // nodejsWatcherLib.ts `doWatchWithExistingWatcher` and baseWatcher.ts `doMonitorWithExistingWatcher`:
-        // uncorrelated changes already arrive via `$onFileEvent`.
-        main_thread.reused.insert(watch_session, WorkspaceFileWatch { path, has_fallback: false });
+        // uncorrelated changes already arrive via `$onFileEvent`. `take_events` follows the coverage from here on.
+        let has_fallback = !main_thread.workspace_changes.covers_flat(&path);
+        if has_fallback && let Some(watcher) = &mut main_thread.watcher {
+            watcher.queue_watch(watch_session, path.clone(), false, excludes);
+        }
+        main_thread.reused.insert(watch_session, WorkspaceFileWatch { path, has_fallback });
     } else if let Some(watcher) = &mut main_thread.watcher {
         // The session answers every other call of the extension host: a large tree takes seconds (rscode#1643).
         watcher.queue_watch(watch_session, path, recursive, excludes);
@@ -807,6 +811,32 @@ mod tests {
         let main = files(&mut session);
         main.take_events();
         assert!(main.watcher.as_ref().unwrap().roots().is_empty());
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    /// The window reaches a folder that joins the workspace after its walk of the others (rscode#1643): an extension's
+    /// own flat watch in it, made before, would report every change a second time.
+    #[test]
+    fn a_flat_watch_ends_once_the_window_watches_its_folder() {
+        let settings = Arc::new(Mutex::new(Settings::load(Registry::with_extensions(&[]), PathBuf::from("/nonexistent/User"), None)));
+        let folder = std::env::temp_dir().join(format!("workspace-late-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let changes = FileChanges::default();
+        let mut window = Watcher::new(|_| {}).unwrap();
+        changes.set_workspace_watcher(&window);
+        let (host, _peer) = crate::ExtensionHost::silent(crate::Inbox::default());
+        let mut session = Session::new(host);
+        session.files = Some(MainThreadFiles::new(&changes, &[], settings, crate::Inbox::default().waker(), Arc::new(|_| {})));
+        let args = [json!("vscode.git"), json!(1), file_uri(&folder), json!({ "recursive": false }), json!(false)].map(Arg::Json);
+        assert!(matches!(serve(&mut session, 1, "$watch", &args), Message::ReplyOk { .. }));
+        let main = files(&mut session);
+        assert_eq!(main.watcher.as_ref().unwrap().roots(), std::slice::from_ref(&folder));
+        window.watch(1, &folder, true, &[]).unwrap();
+        main.take_events();
+        assert!(main.watcher.as_ref().unwrap().roots().is_empty(), "the window and the extension host both watch the folder");
+        window.unwatch(1);
+        main.take_events();
+        assert_eq!(main.watcher.as_ref().unwrap().roots(), std::slice::from_ref(&folder));
         std::fs::remove_dir_all(&folder).unwrap();
     }
 
