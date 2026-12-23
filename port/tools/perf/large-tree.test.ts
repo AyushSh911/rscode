@@ -3,6 +3,9 @@ import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
+// large-tree ends with sync, which took over bun's 5 s on a machine that others write to.
+const timeout = 60_000;
+
 test('the tree has the asked folders and files, most of them ignored, in one commit', () => {
 	const dir = mkdtempSync(join(tmpdir(), 'large-tree-test-'));
 	const tree = join(dir, 'tree');
@@ -23,7 +26,7 @@ test('the tree has the asked folders and files, most of them ignored, in one com
 	expect(run('git', '-C', tree, 'status', '--porcelain')).toBe('');
 	expect(run('git', '-C', tree, 'rev-list', '--count', 'HEAD').trim()).toBe('1');
 	rmSync(dir, { recursive: true });
-});
+}, timeout);
 
 test('counts that leave nothing outside node_modules make no tree', () => {
 	const dir = mkdtempSync(join(tmpdir(), 'large-tree-test-'));
@@ -35,4 +38,4 @@ test('counts that leave nothing outside node_modules make no tree', () => {
 	}
 	expect(exitCode('100', '100')).toBe(0);
 	rmSync(dir, { recursive: true });
-});
+}, timeout);
