@@ -1251,7 +1251,8 @@ fn reuse_startup_backup(user_data: &Path, startup: &mut WindowRequest, restored:
     {
         let window = restored.remove(index);
         startup.backup_folder = window.backup_path;
-        startup.ui = window.ui;
+        // The file was asked for, so its window does not come back minimized.
+        startup.ui = window.ui.map(|ui| windows_state::UiState { minimized: false, ..ui });
     }
 }
 
@@ -1294,7 +1295,7 @@ fn a_file_startup_reuses_only_the_window_that_owns_its_backup() {
         windows_state::WindowState { backup_path: Some(home(id)), ..Default::default() }
     };
     let recovered = windows_state::WindowState {
-        ui: Some(windows_state::UiState { mode: windows_state::NORMAL, display: None, x: 10., y: 20., width: 800., height: 600., minimized: false }),
+        ui: Some(windows_state::UiState { mode: windows_state::NORMAL, display: None, x: 10., y: 20., width: 800., height: 600., minimized: true }),
         ..backed_up("after-last-session")
     };
     let old = backed_up("last-session");
@@ -1318,7 +1319,8 @@ fn a_file_startup_reuses_only_the_window_that_owns_its_backup() {
 
     restored.push(old.clone());
     reuse_startup_backup(&dir, &mut startup, &mut restored);
-    assert_eq!((startup.backup_folder, startup.ui, startup.files), (recovered.backup_path, recovered.ui, files));
+    let shown = recovered.ui.map(|ui| windows_state::UiState { minimized: false, ..ui });
+    assert_eq!((startup.backup_folder, startup.ui, startup.files), (recovered.backup_path, shown, files));
     assert_eq!(restored, [old]);
     std::fs::remove_dir_all(dir).unwrap();
 }
