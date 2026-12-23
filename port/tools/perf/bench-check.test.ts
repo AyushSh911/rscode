@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 // The budgets of port/budgets.json, as docs/performance.md "Whole app, measured from outside" says where each comes from.
-const held = { window_s: 0.66, ready_s: 2.89, cpu_s: 2.42, idle_pct: 0.5, exthost_mib: 78, quit_s: 0.13, peak_footprint_mib: 228, peak_rss_mib: 343, process_peaks_footprint_mib: 370, process_peaks_rss_mib: 701, footprint_mib: 207, rss_mib: 326, load: 3 };
+const held = { window_s: 0.66, extension_s: 1.1, ready_s: 2.89, cpu_s: 2.42, idle_pct: 0.5, exthost_mib: 78, quit_s: 0.13, peak_footprint_mib: 228, peak_rss_mib: 343, process_peaks_footprint_mib: 370, process_peaks_rss_mib: 701, footprint_mib: 207, rss_mib: 326, load: 3 };
 
 // A metric's value is its samples in the order of the rounds, or one number that every round measured.
 function check(runs: Record<string, Record<string, number | number[]>>, ...args: string[]) {
