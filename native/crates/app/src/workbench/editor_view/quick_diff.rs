@@ -116,6 +116,18 @@ pub(super) struct Entry {
     pub(super) changes_version: u32,
 }
 
+impl Entry {
+    /// The entry with the originals its providers gave for `generation`; while they are the same ones, what is drawn stays
+    /// until the next diff.
+    fn asked_again(self, quick_diffs: Vec<QuickDiff>, generation: u64) -> Entry {
+        let drawn = match self.quick_diffs == quick_diffs {
+            true => Entry { pending: false, versions: Vec::new(), next: None, diffing: false, ..self },
+            false => Entry::default(),
+        };
+        Entry { quick_diffs, generation: Some(generation), ..drawn }
+    }
+}
+
 #[derive(Default)]
 pub struct QuickDiffs {
     pub(super) entries: HashMap<(String, PathBuf), Entry>,
@@ -605,13 +617,7 @@ impl Workbench {
             }
             let _ = workbench.update(cx, |workbench, cx| {
                 if let Some(entry) = workbench.quick_diffs.entries.get_mut(&key) {
-                    let mut asked = Entry { quick_diffs, generation: Some(generation), ..Entry::default() };
-                    // The same originals: the changes stay drawn until they are diffed again.
-                    if asked.quick_diffs == entry.quick_diffs {
-                        (asked.changes, asked.all_changes) = (std::mem::take(&mut entry.changes), std::mem::take(&mut entry.all_changes));
-                        (asked.changes_version, asked.shown) = (entry.changes_version, entry.shown);
-                    }
-                    *entry = asked;
+                    *entry = std::mem::take(entry).asked_again(quick_diffs, generation);
                 }
                 cx.notify();
             });
@@ -1009,6 +1015,20 @@ mod tests {
         assert_eq!(moved(&[((1, 0), (1, 0), (3, 0))], 10), [(0, 0, 1, 1), (5, 6, 5, 7), (8, 0, 9, 9)], "two lines above move those below");
         assert_eq!(moved(&[((0, 0), (7, 0), (0, 0))], 1), [(0, 0, 1, 1), (1, 1, 1, 2), (1, 0, 2, 2)], "deleted lines leave their changes on a line that exists");
         assert_eq!(moved(&[], 2), [(0, 0, 1, 1), (2, 2, 2, 3), (2, 0, 3, 3)], "a model replaced without its edits");
+    }
+
+    #[test]
+    fn the_same_originals_keep_the_changes_drawn_until_the_next_diff() {
+        let quick_diffs = |id: &str| vec![QuickDiff { id: id.into(), label: String::new(), kind: QuickDiffKind::Primary, original: Side { scheme: "git".into(), path: "/a.txt".into() } }];
+        let entry = |id: &str| {
+            let ends = vec![(Position::new(2, 0), Position::new(3, 0))];
+            Entry { quick_diffs: quick_diffs("git"), versions: vec![1, 0, 4], shown: 4, changes: vec![change(ChangeKind::Modify, (3, 4), (3, 4), 0, (3, 5))], ends, ..Entry::default() }.asked_again(quick_diffs(id), 7)
+        };
+        let same = entry("git");
+        assert_eq!((same.changes.len(), same.ends.len(), same.shown), (1, 1, 4));
+        assert_eq!((same.generation, same.versions.len()), (Some(7), 0), "diffed again");
+        let other = entry("svn");
+        assert_eq!((other.changes.len(), other.ends.len(), other.quick_diffs), (0, 0, quick_diffs("svn")));
     }
 
     #[test]
