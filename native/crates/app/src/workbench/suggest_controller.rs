@@ -1046,6 +1046,9 @@ fn word_automaton(source: &str, flags: &str) -> Option<regex::Regex> {
     while let Some(c) = chars.next() {
         match (c, chars.as_str().chars().next()) {
             ('\\', Some(angle @ ('<' | '>'))) => pattern.push(angle),
+            // Oniguruma's `\w`: without the two joiners, with the Latin-1 superscripts and fractions.
+            ('\\', Some('w')) => pattern.push_str(r"[[\w--[\x{200c}\x{200d}]]\xb2\xb3\xb9\xbc-\xbe]"),
+            ('\\', Some('W')) => return None,
             ('\\', Some(escaped)) => pattern.extend(['\\', escaped]),
             _ => {
                 pattern.push(c);
