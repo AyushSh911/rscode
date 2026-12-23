@@ -280,6 +280,7 @@ pub(crate) mod inspect_tokens;
 mod gutter_mouse;
 mod word_wrap;
 mod smooth_scrolling;
+mod startup_timings;
 mod sticky_outline;
 mod save_conflict;
 mod editor_state;
@@ -1453,6 +1454,7 @@ impl Workbench {
         for closed in std::mem::take(&mut self.editors.closed) {
             self.remember_closed_editor(closed);
         }
+        self.text_selection.extension_editors_changed(&self.editors);
         self.release_closed_wait_files();
         self.record_navigation(None);
         self.editors.panel_editor_shown = self.output_view_visible() && self.output_editor().is_some();
