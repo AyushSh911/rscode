@@ -459,10 +459,13 @@ fn startup_requests(mut command_line: workbench::command_line::CommandLine, mut 
     first.files = command_line.files;
     let profile = first.profile.clone();
     let development = first.development.clone();
+    // The environment only: the inspect port would be one for every host and `debug_id` finds the debugged window.
+    let host_env = first.host_debug.env.clone();
     std::iter::once(first).chain(workspaces.map(move |workspace| WindowRequest {
         workspace: Some(workspace),
         profile: profile.clone(),
         development: development.clone(),
+        host_debug: ExtensionHostDebug { env: host_env.clone(), ..ExtensionHostDebug::default() },
         ..WindowRequest::default()
     }))
 }
