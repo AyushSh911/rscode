@@ -100,6 +100,40 @@ fn run(workbench: &gpui::Entity<Workbench>, cx: &mut VisualTestContext, command:
 }
 
 #[test]
+fn startup_opens_each_folder_and_sends_files_only_to_the_first_window() {
+    let dir = std::env::temp_dir().join(format!("code-gpui-cli-startup-{}", std::process::id()));
+    for folder in ["a", "b"] {
+        std::fs::create_dir_all(dir.join(folder)).unwrap();
+    }
+    let development = Some(crate::ExtensionDevelopment { extension_path: dir.join("extension"), tests_path: Some(dir.join("tests")) });
+    for args in [&["--add", "a", "a", "b", "file.txt"][..], &["a", "b", "a", "file.txt"]] {
+        let args = [args, &["--wait", "--waitMarkerFilePath", "/tmp/marker"]].concat();
+        let mut requests = crate::startup_requests(command_line(&args, &dir), crate::WindowRequest { development: development.clone(), ..Default::default() });
+        let first = requests.next().unwrap();
+        assert_eq!(first.workspace, Some(config::workspace::Workspace::folder(dir.join("a"))));
+        assert_eq!(first.development, development);
+        assert_eq!(first.files.open[0].path, dir.join("file.txt"));
+        assert_eq!(first.files.wait_marker, Some(PathBuf::from("/tmp/marker")));
+        let second = requests.next().unwrap();
+        assert_eq!(second.workspace, Some(config::workspace::Workspace::folder(dir.join("b"))));
+        assert_eq!(second.development, development);
+        assert_eq!(second.files, super::FilesToOpen::default());
+        assert!(requests.next().is_none());
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn add_without_a_window_opens_a_directory_with_a_workspace_extension_as_a_folder() {
+    let dir = std::env::temp_dir().join(format!("code-gpui-cli-extension-{}", std::process::id()));
+    let folder = dir.join("a.code-workspace");
+    std::fs::create_dir_all(&folder).unwrap();
+    let mut requests = crate::startup_requests(command_line(&["--add", "a.code-workspace"], &dir), crate::WindowRequest::default());
+    assert_eq!(requests.next().unwrap().workspace, Some(config::workspace::Workspace::folder(folder)));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn the_command_line_sorts_folders_files_and_the_wait_marker() {
     let dir = std::env::temp_dir().join(format!("code-gpui-cli-sort-{}", std::process::id()));
     std::fs::create_dir_all(dir.join("folder")).unwrap();
