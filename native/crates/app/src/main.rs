@@ -283,7 +283,6 @@ fn main() -> anyhow::Result<()> {
     let mut command_line = workbench::command_line::CommandLine::from_args(&parsed, &working_dir);
     // The first start has no window to remove from: windowsMainService.ts opens the folders instead.
     command_line.without_window();
-    let (new_window, reuse_window) = (command_line.new_window, command_line.reuse_window);
     let workspace = command_line.workspaces.into_iter().next().map(Workspace::open).or_else(|| command_line.folder_uris.into_iter().next().map(Workspace::folder_uri));
     let files = command_line.files;
     let development = ExtensionDevelopment::from_args(&args)?;
@@ -348,21 +347,15 @@ fn main() -> anyhow::Result<()> {
         let launch_urls: Vec<Vec<String>> = std::iter::from_fn(|| urls.try_recv().ok()).collect();
         let opens_documents = no_cli_paths && launch_urls.iter().flatten().any(|url| url.starts_with("file:"));
         let exact_restore = windows_state::take_exact_restore(&app.user_data);
-        let (mut restored, opens_files_in_new_window) = if restores {
-            let settings = startup_settings(&app.user_data);
-            let files_in_new_window = !no_cli_paths && !reuse_window
-                && (new_window || settings.get_value(Some("window.openFilesInNewWindow")).is_some_and(|value| value == "on"));
-            (last_session_windows(&app.user_data, opens_documents || !no_cli_paths, &settings), files_in_new_window)
-        } else {
-            (Vec::new(), false)
+        let mut restored = match restores {
+            true => last_session_windows(&app.user_data, !no_cli_paths, opens_documents),
+            false => Vec::new(),
         };
         // windowsMainService.ts `openInBrowserWindow`: a window comes back minimized only in an exact restore.
         for ui in restored.iter_mut().filter_map(|window| window.ui.as_mut()) {
             ui.minimized &= exact_restore.is_some();
         }
-        if !opens_files_in_new_window {
-            reuse_startup_backup(&app.user_data, &mut startup, &mut restored);
-        }
+        reuse_startup_backup(&app.user_data, &mut startup, &mut restored);
         let opens_startup = !opens_documents && (!no_cli_paths || restored.is_empty());
         cx.spawn(async move |cx| {
             let mut opened_urls = futures::StreamExt::chain(futures::stream::iter(launch_urls), urls);
@@ -1161,10 +1154,11 @@ fn startup_settings_match_the_default_profile() {
 
 /// windowsMainService.ts `getPathsToOpen` at startup: the last session's windows open for a start without paths, and
 /// next to the command line's paths or the documents Finder hands the app with `window.restoreWindows` `preserve`.
-fn last_session_windows(user_data: &Path, has_target: bool, user_settings: &config::model::ConfigurationModel) -> Vec<windows_state::WindowState> {
+fn last_session_windows(user_data: &Path, cli_paths: bool, opens_documents: bool) -> Vec<windows_state::WindowState> {
+    let user_settings = startup_settings(user_data);
     let setting = user_settings.get_value(Some("window.restoreWindows"));
     let setting = setting.as_ref().and_then(|value| value.as_str()).unwrap_or("all");
-    if has_target && setting != "preserve" {
+    if (cli_paths || opens_documents) && setting != "preserve" {
         return Vec::new();
     }
     let restore_fullscreen = user_settings.get_value(Some("window.restoreFullscreen")) == Some(json!(true));
@@ -1178,16 +1172,17 @@ fn last_session_windows(user_data: &Path, has_target: bool, user_settings: &conf
 }
 
 /// windowsMainService.ts `doOpen`: open files in the restored empty window that already owns their hot-exit
-/// backup. If it is not in the saved window list, let the new window recover it as usual.
+/// backup. If a backup is not in the saved window list, let the new window recover it as usual.
 fn reuse_startup_backup(user_data: &Path, startup: &mut WindowRequest, restored: &mut Vec<windows_state::WindowState>) {
+    let owner = |backup: String| restored.iter().position(|window| {
+        window.workspace.is_none() && window.folder.is_none()
+            && window.backup_path.as_deref().and_then(Path::file_name).is_some_and(|name| name == backup.as_str())
+    });
     if startup.workspace.is_none()
         && !startup.files.is_empty()
         && !restored.is_empty()
-        && let Some(backup) = backups::empty_window_backups(user_data).into_iter().next()
-        && let Some(index) = restored.iter().position(|window| {
-            window.workspace.is_none() && window.folder.is_none()
-                && window.backup_path.as_deref().and_then(Path::file_name).is_some_and(|name| name == backup.as_str())
-        })
+        && let Some(owners) = backups::empty_window_backups(user_data).into_iter().map(owner).collect::<Option<Vec<_>>>()
+        && let Some(&index) = owners.first()
     {
         let window = restored.remove(index);
         startup.backup_folder = window.backup_path;
@@ -1214,7 +1209,7 @@ fn a_finder_launch_restores_the_last_session_only_with_preserve() {
     windows_state::save(&user_data, Some(&folder), &[], None);
     let restored_with = |setting: &str| {
         std::fs::write(user_data.join("User/settings.json"), format!(r#"{{ "window.restoreWindows": "{setting}" }}"#)).unwrap();
-        last_session_windows(&user_data, true, &startup_settings(&user_data))
+        last_session_windows(&user_data, false, true)
     };
     assert_eq!(restored_with("preserve"), [folder]);
     assert_eq!(restored_with("all"), []);
@@ -1251,7 +1246,12 @@ fn a_file_startup_reuses_only_the_window_that_owns_its_backup() {
     assert_eq!(restored, [old.clone()]);
 
     backups::write(&home("last-session"), &draft, "", None, b"older").unwrap();
-    restored.push(recovered.clone());
+    let mut restored = vec![recovered.clone()];
+    reuse_startup_backup(&dir, &mut startup, &mut restored);
+    assert!(startup.backup_folder.is_none(), "no other window recovers the unlisted backup");
+    assert_eq!(restored, [recovered.clone()]);
+
+    restored.push(old.clone());
     reuse_startup_backup(&dir, &mut startup, &mut restored);
     assert_eq!((startup.backup_folder, startup.ui, startup.files), (recovered.backup_path, recovered.ui, files));
     assert_eq!(restored, [old]);
