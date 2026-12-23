@@ -937,8 +937,8 @@ impl Workbench {
     }
 
     /// `WorkspaceWatcher.watchWorkspace`: the folders recursively, minus `files.watcherExclude`; the changes reach
-    /// `files_changed`. Called again when the folders change (`onDidChangeWorkspaceFolders`), it keeps the watches of
-    /// the folders that stay: a large one takes seconds to watch again, and its changes are missed until then.
+    /// `files_changed`. Called again when the folders or the settings change, it keeps the watches
+    /// that stay: a large folder takes seconds to watch again, and its changes are missed until then.
     pub fn start_file_watcher(&mut self, cx: &mut Context<Self>) {
         if self.text_files.watcher.is_none() {
             self.text_files.watcher = self.new_file_watcher(cx);
