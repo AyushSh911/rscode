@@ -338,7 +338,7 @@ fn replace_all_writes_every_file_and_clears_the_results(cx: &mut TestAppContext)
 }
 
 /// Replace All replaces the matches its question counts: a running search and one about to start stop for it, and the
-/// search starts over when the answer is no.
+/// search starts over when the answer is no, but not for a query that Find in Files only filled in.
 #[gpui::test]
 fn replace_all_during_a_search_replaces_only_the_matches_on_screen(cx: &mut TestAppContext) {
     let (dir, workbench, cx) = search("search-replace-running", cx);
@@ -349,7 +349,7 @@ fn replace_all_during_a_search_replaces_only_the_matches_on_screen(cx: &mut Test
     });
     cx.run_until_parked();
     let (shown, full) = ([("a.txt".to_string(), 2)], [("a.txt".to_string(), 2), ("sub/b.txt".to_string(), 2)]);
-    for (about_to_start, answer) in [(false, 1), (true, 1), (false, 0)] {
+    for (about_to_start, filled_in, answer) in [(false, false, 1), (true, false, 1), (false, true, 1), (false, false, 0)] {
         workbench.update_in(cx, |workbench, window, cx| {
             drop(workbench.execute_command("workbench.action.findInFiles", vec![json!({ "query": "alpha", "replace": "omega" })], window, cx));
             // Only the open editor's matches are there yet.
@@ -358,6 +358,9 @@ fn replace_all_during_a_search_replaces_only_the_matches_on_screen(cx: &mut Test
                 workbench.search.cancellation.take().unwrap().cancel();
                 workbench.search.run = None;
                 workbench.trigger_search(true, Some(Duration::from_millis(300)), window, cx);
+            }
+            if filled_in {
+                drop(workbench.execute_command("workbench.action.findInFiles", vec![json!({ "query": "beta", "replace": "omega" })], window, cx));
             }
             drop(workbench.execute_command("search.action.replaceAll", Vec::new(), window, cx));
         });
@@ -368,7 +371,7 @@ fn replace_all_during_a_search_replaces_only_the_matches_on_screen(cx: &mut Test
         workbench.update(cx, |workbench, cx| workbench.close_custom_dialog(answer, cx));
         cx.run_until_parked();
         if answer == 1 {
-            assert_eq!(result_files(&workbench, &dir, cx), full, "after a no");
+            assert_eq!(result_files(&workbench, &dir, cx), if filled_in { &shown[..] } else { &full }, "after a no");
         }
     }
     assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "omega beta\nomega\n");

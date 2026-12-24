@@ -906,13 +906,17 @@ impl Workbench {
             cx.background_executor().timer(FILE_CHANGE_DELAY).await;
             let _ = workbench.update_in(cx, |workbench, window, cx| {
                 let Some(last) = workbench.search.last.as_ref().filter(|_| !cancellation.is_cancelled()) else { return };
-                // Find in Files can have filled in a query that nobody submitted, or a setting can have changed.
-                let is_submitted = || workbench.text_query(&workbench.search.configuration()).is_ok_and(|query| query == last.query);
-                if last.watches != workbench.search_watches(&last.query) && is_submitted() {
+                if last.watches != workbench.search_watches(&last.query) && workbench.still_asks_for_last_search() {
                     workbench.run_search(true, false, window, cx);
                 }
             });
         }));
+    }
+
+    /// Find in Files can have filled in a query that nobody submitted, or a setting can have changed.
+    fn still_asks_for_last_search(&self) -> bool {
+        let last = self.search.last.as_ref();
+        last.is_some_and(|last| self.text_query(&self.search.configuration()).is_ok_and(|query| query == last.query))
     }
 
     fn search_watches(&self, query: &search::query::Query) -> Option<Vec<FolderWatch>> {
@@ -1427,7 +1431,7 @@ impl Workbench {
             return Outcome::done();
         }
         // What is confirmed is what is on screen: a search that can still change it stops, and starts over after a no.
-        let stopped = [self.search.delayed.take(), self.search.run.take()].into_iter().flatten().any(|task| !task.is_ready());
+        let [typed, ran] = [self.search.delayed.take(), self.search.run.take()].map(|task| task.is_some_and(|task| !task.is_ready()));
         if let Some(cancellation) = self.search.cancellation.take() {
             cancellation.cancel();
         }
@@ -1438,9 +1442,11 @@ impl Workbench {
         let message = replace_all_confirmation_message(occurrences, files, &replace_value);
         cx.spawn_in(window, async move |workbench, cx| {
             if !confirm(&workbench, cx, PromptLevel::Info, message, None, &crate::nls::localize_key(Some("vs/workbench/contrib/search/browser/searchView#replaceAll.confirm.button"), "&&Replace")).await {
-                if stopped {
-                    let _ = workbench.update_in(cx, |workbench, window, cx| workbench.run_search(true, false, window, cx));
-                }
+                let _ = workbench.update_in(cx, |workbench, window, cx| {
+                    if typed || ran && workbench.still_asks_for_last_search() {
+                        workbench.run_search(true, typed, window, cx);
+                    }
+                });
                 return;
             }
             let _ = workbench.update(cx, |workbench, cx| {
