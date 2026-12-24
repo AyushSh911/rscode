@@ -1518,12 +1518,21 @@ mod tests {
         watcher.watch(2, &dir.join("later.txt"), false, &[]).unwrap();
         let (suspended, registered) = { let watches = watcher.watches.lock().unwrap(); (watches[&2].suspended, watches[&2].registered) };
         assert!(!suspended && !registered, "covered by the recursive watch");
+        // FSEvents can report a file twice that is made just after its stream started.
+        std::thread::sleep(Duration::from_millis(200));
         std::fs::write(dir.join("later.txt"), "").unwrap();
+        let added = Change { path: dir.join("later.txt"), kind: ChangeType::Added };
+        let mut changes = Vec::new();
+        // It took FSEvents up to 2.8 s to report the file.
+        while !changes.contains(&added)
+            && let Ok(batch) = batches.recv_timeout(Duration::from_secs(5))
+        {
+            changes.extend(batch);
+        }
         // Past the event batching.
         std::thread::sleep(Duration::from_millis(500));
-        let added = Change { path: dir.join("later.txt"), kind: ChangeType::Added };
-        let reported = batches.try_iter().flatten().filter(|change| *change == added).count();
-        assert_eq!(reported, 1);
+        changes.extend(batches.try_iter().flatten());
+        assert_eq!(changes.iter().filter(|change| **change == added).count(), 1, "{changes:?}");
         drop(watcher);
         std::fs::remove_dir_all(&dir).unwrap();
     }
