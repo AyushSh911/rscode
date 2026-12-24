@@ -4,7 +4,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
@@ -84,8 +84,9 @@ struct Watch {
     /// Whether the poller last found the path missing: a suspended watch resumes when it goes from missing to found,
     /// as baseWatcher.ts `doMonitorWithNodeJS`, so a path that exists and cannot be watched waits to be created again.
     missing: bool,
-    /// inotify's limit ended its walk: some of its folders have no watch.
-    cut_short: bool,
+    /// inotify's limit ended its walk: some of its folders have no watch. Set before the walk releases notify, so that
+    /// `Registrar::unwatch` finds it after it gave slots back.
+    cut_short: Arc<AtomicBool>,
 }
 
 impl Watch {
@@ -546,7 +547,7 @@ impl Registrar {
             self.recursive_roots.lock().unwrap().insert(id, (path.to_path_buf(), real_root.clone()));
         }
         let started = start(&mut self.fs_events.lock().unwrap(), &watches, path, &real_root, recursive, &excludes, &self.errors);
-        let mut watch = Watch { root: path.to_path_buf(), real_root, recursive, excludes, registered: false, suspended: false, missing: false, cut_short: false };
+        let mut watch = Watch { root: path.to_path_buf(), real_root, recursive, excludes, registered: false, suspended: false, missing: false, cut_short: Arc::default() };
         watch.set(started);
         watches.insert(id, watch);
         // POLLER is locked before a watcher's watches, never after.
@@ -590,7 +591,7 @@ impl Registrar {
             suspended |= started.is_suspended();
         }
         if recursive {
-            uncovered.extend(watches.iter_mut().filter_map(|(id, other)| std::mem::take(&mut other.cut_short).then_some(*id)));
+            uncovered.extend(watches.iter().filter(|(_, other)| other.cut_short.swap(false, Ordering::Relaxed)).map(|(id, _)| *id));
         }
         drop(fs_events);
         drop(watches);
@@ -830,23 +831,21 @@ const FOLDER_BATCH: usize = 256;
 /// The caller holds none of the watcher's locks: the walk takes seconds in a large tree and does not end in a mount
 /// that does not answer, and the extension host's session waits for `watches` in `covers_flat`.
 fn watch_folders(watches: &Mutex<HashMap<u64, Watch>>, fs_events: &Mutex<Backend>, errors: &Errors, id: u64, from: Option<&Path>) {
-    let (root, excludes) = match watches.lock().unwrap().get(&id) {
-        Some(watch) if watch.registered && one_folder_at_a_time(watch.recursive, &watch.excludes) => (watch.root.clone(), watch.excludes.clone()),
+    let (root, excludes, cut_short) = match watches.lock().unwrap().get(&id) {
+        Some(watch) if watch.registered && one_folder_at_a_time(watch.recursive, &watch.excludes) => (watch.root.clone(), watch.excludes.clone(), watch.cut_short.clone()),
         _ => return,
     };
     let mut found = Vec::new();
     let mut watched = vec![from.unwrap_or(&root).to_path_buf()];
     while !(watched.is_empty() && found.is_empty()) {
         for dir in watched {
-            let entries = match std::fs::read_dir(&dir) {
-                Ok(entries) => entries,
-                Err(error) => {
-                    let error = failed_watch(notify::Error::io(error).add_path(dir.clone()), &dir, true);
-                    report(errors, &error);
-                    continue;
-                }
-            };
-            for entry in entries.flatten() {
+            if errors.lock().unwrap().dropped {
+                return;
+            }
+            let unreadable = |error| report(errors, &failed_watch(notify::Error::io(error).add_path(dir.clone()), &dir, true));
+            let Ok(entries) = std::fs::read_dir(&dir).map_err(unreadable) else { continue };
+            for entry in entries {
+                let Ok(entry) = entry.map_err(unreadable) else { continue };
                 if !entry.file_type().is_ok_and(|file_type| file_type.is_dir()) {
                     continue;
                 }
@@ -858,9 +857,6 @@ fn watch_folders(watches: &Mutex<HashMap<u64, Watch>>, fs_events: &Mutex<Backend
             }
         }
         watched = found.split_off(found.len().saturating_sub(FOLDER_BATCH));
-        if errors.lock().unwrap().dropped {
-            return;
-        }
         let mut fs_events = {
             let watches = watches.lock().unwrap();
             if !watches.get(&id).is_some_and(|watch| watch.registered) {
@@ -873,17 +869,9 @@ fn watch_folders(watches: &Mutex<HashMap<u64, Watch>>, fs_events: &Mutex<Backend
             fs_events.lock().unwrap()
         };
         if !watch_flat(&mut fs_events, &mut watched, errors) {
-            drop(fs_events);
-            cut_short(watches, id);
+            cut_short.store(true, Ordering::Relaxed);
             return;
         }
-    }
-}
-
-/// `Registrar::unwatch` goes on with the walk once another watch gives its slots back.
-fn cut_short(watches: &Mutex<HashMap<u64, Watch>>, id: u64) {
-    if let Some(watch) = watches.lock().unwrap().get_mut(&id) {
-        watch.cut_short = true;
     }
 }
 
@@ -914,29 +902,33 @@ fn watch_created_folder(watches: &Mutex<HashMap<u64, Watch>>, fs_events: &Mutex<
     if !is_folder(path) {
         return;
     }
-    let (ids, mut backend) = {
+    let (covering, mut backend) = {
         let watches = watches.lock().unwrap();
         if watches.values().any(|watch| watch.registered && watch.root == path) {
             return;
         }
         let covering = watches.iter().filter(|(_, watch)| watch.registered && one_folder_at_a_time(watch.recursive, &watch.excludes) && watch.covers_folder(path).is_some());
-        let ids: Vec<u64> = covering.map(|(id, _)| *id).collect();
-        if ids.is_empty() {
+        let covering: Vec<(u64, Arc<AtomicBool>)> = covering.map(|(id, watch)| (*id, watch.cut_short.clone())).collect();
+        if covering.is_empty() {
             return;
         }
         // Before `watches` is released, as in `watch_folders`.
-        (ids, fs_events.lock().unwrap())
+        (covering, fs_events.lock().unwrap())
     };
     let mut created = vec![path.to_path_buf()];
-    let whole = watch_flat(&mut backend, &mut created, errors);
-    drop(backend);
-    // Each one walks it: they can exclude different folders.
-    for id in ids {
-        if !whole {
-            cut_short(watches, id);
-        } else if !created.is_empty() {
-            watch_folders(watches, fs_events, errors, id, Some(path));
+    if !watch_flat(&mut backend, &mut created, errors) {
+        for (_, cut_short) in covering {
+            cut_short.store(true, Ordering::Relaxed);
         }
+        return;
+    }
+    drop(backend);
+    if created.is_empty() {
+        return;
+    }
+    // Each one walks it: they can exclude different folders.
+    for (id, _) in covering {
+        watch_folders(watches, fs_events, errors, id, Some(path));
     }
 }
 
@@ -2613,6 +2605,43 @@ mod tests {
         drop(watcher);
         drop(release);
         assert_eq!(next(), Err(RecvTimeoutError::Disconnected), "the walk went on");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// `Registrar::unwatch` looks for the walks to go on with under both locks, once: a walk the limit ended while it
+    /// gave slots back must be marked by the time notify is free.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_walk_the_limit_ends_is_marked_before_notify_is_free() {
+        let dir = std::env::temp_dir().join(format!("files-limit-marked-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let refused = dir.join("a");
+        std::fs::create_dir_all(&refused).unwrap();
+        let mut watcher = Watcher::new(|_| {}).unwrap();
+        let (walking, reached) = channel();
+        let (release, released) = channel::<()>();
+        let below = refused.clone();
+        *watcher.fs_events.lock().unwrap() = Box::new(StubBackend(move |op: &PathOp| {
+            if op.as_path() != below {
+                return Ok(());
+            }
+            walking.send(()).unwrap();
+            let _ = released.recv();
+            Err(notify::Error::new(notify::ErrorKind::MaxFilesWatch))
+        }));
+        let marked = |watcher: &Watcher| {
+            reached.recv_timeout(Duration::from_secs(3)).unwrap();
+            let watches = watcher.watches.lock().unwrap();
+            release.send(()).unwrap();
+            let _notify = watcher.fs_events.lock().unwrap();
+            watches[&1].cut_short.swap(false, Ordering::Relaxed)
+        };
+        watcher.queue_watch(1, dir.clone(), true, vec!["never".into()]);
+        assert!(marked(&watcher), "the first walk");
+        std::thread::scope(|scope| {
+            scope.spawn(|| watch_created_folder(&watcher.watches, &watcher.fs_events, &refused, &watcher.errors));
+            assert!(marked(&watcher), "a created folder");
+        });
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
