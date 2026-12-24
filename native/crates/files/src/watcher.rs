@@ -310,7 +310,7 @@ pub struct Watcher {
 /// A request for the watcher's queue thread, run in the order it was queued.
 enum Queued {
     Watch { id: u64, path: PathBuf, recursive: bool, excludes: Vec<String> },
-    Unwatch(u64),
+    Unwatch(Vec<u64>),
     /// Answered once every request queued before it has run.
     Flush(Sender<()>),
 }
@@ -401,7 +401,12 @@ impl Watcher {
 
     /// `unwatch` on the queue thread, after the requests queued before it.
     pub fn queue_unwatch(&mut self, id: u64) {
-        self.send(Queued::Unwatch(id));
+        self.queue_unwatch_all(vec![id]);
+    }
+
+    /// `queue_unwatch` of watches that end together: the end of one does not start another one it covered.
+    pub fn queue_unwatch_all(&mut self, ids: Vec<u64>) {
+        self.send(Queued::Unwatch(ids));
     }
 
     /// Whether a queued request still runs or waits: without end behind a walk in a mount that does not answer.
@@ -476,7 +481,7 @@ impl Watcher {
     }
 
     pub fn unwatch(&mut self, id: u64) {
-        self.registrar().unwatch(id);
+        self.registrar().unwatch(&[id]);
     }
 
     fn registrar(&self) -> Registrar {
@@ -504,7 +509,7 @@ fn run_queue(requests: &Receiver<Queued>, registrar: &Registrar, unfinished: &At
                     eprintln!("[File Watcher] {}: {error}", path.display());
                 }
             }
-            Queued::Unwatch(id) => registrar.unwatch(id),
+            Queued::Unwatch(ids) => registrar.unwatch(&ids),
         }
         unfinished.fetch_sub(1, Ordering::SeqCst);
     }
@@ -537,17 +542,19 @@ impl Registrar {
         Ok(())
     }
 
-    fn unwatch(&self, id: u64) {
+    fn unwatch(&self, ids: &[u64]) {
         let mut watches = self.watches.lock().unwrap();
         // Under `watches`: `resume_appeared` inserts the root again while it holds them.
-        self.recursive_roots.lock().unwrap().remove(&id);
-        let Some(watch) = watches.remove(&id) else { return };
-        if !watch.registered {
+        self.recursive_roots.lock().unwrap().retain(|id, _| !ids.contains(id));
+        let removed: Vec<Watch> = ids.iter().filter_map(|id| watches.remove(id)).filter(|watch| watch.registered).collect();
+        drop(watches);
+        if removed.is_empty() {
             return;
         }
-        drop(watches);
-        unwatch_folders(&self.watches, &self.fs_events, &watch);
-        // The watches below this one's path get their own place in the stream.
+        for watch in &removed {
+            unwatch_folders(&self.watches, &self.fs_events, watch);
+        }
+        // The watches below their paths get their own place in the stream.
         let mut watches = self.watches.lock().unwrap();
         let mut fs_events = self.fs_events.lock().unwrap();
         let mut uncovered: Vec<u64> = watches.iter().filter(|(_, other)| !other.registered && !other.suspended).map(|(id, _)| *id).collect();
@@ -563,7 +570,7 @@ impl Registrar {
         }
         drop(fs_events);
         drop(watches);
-        if watch.recursive {
+        if removed.iter().any(|watch| watch.recursive) {
             self.polled().coverage_changed(false);
         }
         if suspended && let Err(error) = poll_suspended(self.polled()) {
@@ -2284,6 +2291,29 @@ mod tests {
         fn kind() -> notify::WatcherKind {
             notify::WatcherKind::NullWatcher
         }
+    }
+
+    /// The end of a watch starts those it covered, but not one that ends with it.
+    #[test]
+    fn watches_that_end_together_do_not_start_each_other() {
+        let dir = std::env::temp_dir().join(format!("files-end-together-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("below")).unwrap();
+        let mut watcher = Watcher::new(|_| {}).unwrap();
+        let started = Arc::new(Mutex::new(Vec::new()));
+        let seen = started.clone();
+        *watcher.fs_events.lock().unwrap() = Box::new(StubBackend(move |op: &PathOp| {
+            if let PathOp::Watch(path, _) = op {
+                seen.lock().unwrap().push(path.clone());
+            }
+            Ok(())
+        }));
+        watcher.watch(1, &dir, true, &[]).unwrap();
+        watcher.watch(2, &dir.join("below"), true, &[]).unwrap();
+        watcher.queue_unwatch_all(vec![1, 2]);
+        assert!(watcher.roots().is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(*started.lock().unwrap(), [dir]);
     }
 
     /// The extension host's session asks `covers_flat` for each flat `$watch`, also while the window stops watching a

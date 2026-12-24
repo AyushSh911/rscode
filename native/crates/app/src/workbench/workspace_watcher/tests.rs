@@ -323,13 +323,15 @@ fn a_folder_that_leaves_while_the_queue_is_busy_does_not_hold_the_others(cx: &mu
 fn folders_that_leave_with_the_one_above_them_are_not_watched_again(cx: &mut TestAppContext) {
     let root = std::env::temp_dir().join(format!("code-gpui-leave-together-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
-    let above_and_below: Vec<_> = std::iter::once("b".to_owned()).chain((0..20).map(|n| format!("b/{n}"))).collect();
-    let folders: Vec<_> = std::iter::once("a").chain(above_and_below.iter().map(String::as_str)).collect();
-    for folder in &folders {
+    for folder in ["a", "above/1/2/3/4"] {
         std::fs::create_dir_all(root.join(folder)).unwrap();
     }
+    // Its path is shorter than the one that covers it. Windows has no such folder.
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(root.join("above/1"), root.join("s")).unwrap();
+    let leaving = ["above", "above/1", "above/1/2", "above/1/2/3", "above/1/2/3/4", "s"];
     let file = root.join("w.code-workspace");
-    let folders: Vec<_> = folders.iter().map(|folder| json!({ "path": folder })).collect();
+    let folders: Vec<_> = std::iter::once("a").chain(leaving).map(|folder| json!({ "path": folder })).collect();
     std::fs::write(&file, json!({ "folders": folders }).to_string()).unwrap();
     let (workbench, cx) = open_workspace(config::workspace::Workspace::open(file), root.join("user"), cx);
     cx.executor().allow_parking();
@@ -344,11 +346,40 @@ fn folders_that_leave_with_the_one_above_them_are_not_watched_again(cx: &mut Tes
         })
     });
     workbench.update_in(cx, |workbench, window, cx| {
-        workbench.update_workspace_folders(1, above_and_below.len(), Vec::new(), false, window, cx).unwrap();
+        workbench.update_workspace_folders(1, leaving.len(), Vec::new(), false, window, cx).unwrap();
         assert_eq!(workbench.text_files.watcher.as_ref().unwrap().roots(), [root.join("a")]);
     });
+    let coverage_changes = *coverage_changes.lock().unwrap();
     std::fs::remove_dir_all(&root).unwrap();
-    assert_eq!(*coverage_changes.lock().unwrap(), 1, "only the end of b changes what is watched");
+    assert_eq!(coverage_changes, 1, "only the end of the folder above changes what is watched");
+}
+
+/// parcelWatcher.ts `removeDuplicateRequests`: a folder added above another one takes its place, so what only the one
+/// below excludes is reported.
+#[gpui::test]
+fn a_folder_added_above_another_one_reports_what_that_one_excludes(cx: &mut TestAppContext) {
+    let root = std::env::temp_dir().join(format!("code-gpui-added-above-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    for folder in ["above/below/.vscode", "above/below/excluded"] {
+        std::fs::create_dir_all(root.join(folder)).unwrap();
+    }
+    std::fs::write(root.join("above/below/.vscode/settings.json"), r#"{ "files.watcherExclude": { "**/excluded/**": true } }"#).unwrap();
+    let file = root.join("w.code-workspace");
+    std::fs::write(&file, r#"{ "folders": [{ "path": "above/below" }] }"#).unwrap();
+    let (workbench, cx) = open_workspace(config::workspace::Workspace::open(file), root.join("user"), cx);
+    cx.executor().allow_parking();
+    workbench.update_in(cx, |workbench, window, cx| {
+        workbench.update_workspace_folders(0, 0, vec![file_folder_to_add(root.join("above"), None)], false, window, cx).unwrap();
+        assert_eq!(workbench.text_files.watcher.as_ref().unwrap().roots().len(), 2);
+    });
+    let (changes, reported) = std::sync::mpsc::channel();
+    let _subscription = workbench.read_with(cx, |workbench, _| workbench.file_changes.subscribe(move |batch| _ = changes.send(batch.to_vec())));
+    let written = root.join("above/below/excluded/a.txt");
+    std::fs::write(&written, "x").unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let seen = std::iter::from_fn(|| reported.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())).ok()).any(|batch| batch.iter().any(|change| change.path == written));
+    std::fs::remove_dir_all(&root).unwrap();
+    assert!(seen, "the folder above does not report what the one below excludes");
 }
 
 /// workspaceWatcher.ts `onDidChangeWorkspaceFolders` and parcelWatcher.ts `doWatch`: a folder that is added or removed
