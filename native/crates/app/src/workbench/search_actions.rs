@@ -905,7 +905,7 @@ impl Workbench {
             // A file written just before the search started is heard of only now, and can match outside the list.
             cx.background_executor().timer(FILE_CHANGE_DELAY).await;
             let _ = workbench.update_in(cx, |workbench, window, cx| {
-                if workbench.search.last.as_ref().is_some_and(|last| last.watches != workbench.search_watches(&last.query)) {
+                if !cancellation.is_cancelled() && workbench.search.last.as_ref().is_some_and(|last| last.watches != workbench.search_watches(&last.query)) {
                     workbench.run_search(true, false, window, cx);
                 }
             });

@@ -287,6 +287,21 @@ fn a_file_change_drops_the_files_of_the_last_search(cx: &mut TestAppContext) {
     cx.executor().advance_clock(FILE_CHANGE_DELAY);
     cx.run_until_parked();
     assert_eq!(result_files(&workbench, &dir, cx), full, "just before the narrowed search");
+
+    wait_for_quiet(&workbench, &dir, cx);
+    search_with_a_short_list(&workbench, cx);
+    workbench.update_in(cx, |workbench, window, cx| {
+        workbench.search.input_mut(SearchField::Query).value.set_value("alpha".into());
+        workbench.run_search(true, true, window, cx);
+        drop(workbench.execute_command("search.action.cancel", Vec::new(), window, cx));
+    });
+    change_file(&workbench, &dir, cx);
+    cx.run_until_parked();
+    let canceled = result_files(&workbench, &dir, cx);
+    assert_ne!(canceled, full);
+    cx.executor().advance_clock(FILE_CHANGE_DELAY);
+    cx.run_until_parked();
+    assert_eq!(result_files(&workbench, &dir, cx), canceled, "a canceled search does not start again");
     std::fs::remove_dir_all(dir).unwrap();
 }
 
