@@ -4,7 +4,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
@@ -86,6 +86,9 @@ struct Watch {
     /// Whether the poller last found the path missing: a suspended watch resumes when it goes from missing to found,
     /// as baseWatcher.ts `doMonitorWithNodeJS`, so a path that exists and cannot be watched waits to be created again.
     missing: bool,
+    /// inotify's limit ended its walk: some of its folders have no watch. Set before the walk releases notify, so that
+    /// `Registrar::unwatch` finds it after it gave slots back.
+    cut_short: Arc<AtomicBool>,
 }
 
 impl Watch {
@@ -94,6 +97,13 @@ impl Watch {
         self.registered = started == Started::Registered;
         self.suspended = started.is_suspended();
         self.missing = started == Started::Suspended { missing: true };
+        // Its walk starts over.
+        self.cut_short.store(false, Ordering::Relaxed);
+    }
+
+    /// Whether another watch can rely on it: parcelWatcher.ts `subscribe` skips one that has failed, as ENOSPC makes it.
+    fn delivers(&self) -> bool {
+        self.registered && self.recursive && !self.cut_short.load(Ordering::Relaxed)
     }
 
     /// The event path below `root`, or `None` when the watch does not cover it.
@@ -131,6 +141,11 @@ impl Watch {
 /// `build/`), as parcel's ignore prunes a folder it matches.
 fn is_excluded_folder(excludes: &[Glob], relative: &str) -> bool {
     !relative.is_empty() && excludes.iter().any(|exclude| exclude.is_match(relative) || exclude.is_match(&format!("{relative}/")))
+}
+
+/// A folder a walk enters: a symbolic link to one is not.
+fn is_folder(path: &Path) -> bool {
+    path.symlink_metadata().is_ok_and(|metadata| metadata.is_dir())
 }
 
 /// Whether a watch walks the tree itself, one folder at a time: Linux keeps one inotify watch per folder, so notify's
@@ -218,7 +233,7 @@ impl FileChangesSubscription {
         if !real.is_file() {
             return false;
         }
-        watches.lock().unwrap().values().any(|watch| watch.registered && watch.recursive && watch.covers(&real).as_deref() == Some(path))
+        watches.lock().unwrap().values().any(|watch| watch.delivers() && watch.covers(&real).as_deref() == Some(path))
     }
 
     /// baseWatcher.ts `doMonitorWithExistingWatcher` and nodejsWatcherLib.ts `doWatchWithExistingWatcher`:
@@ -244,8 +259,7 @@ impl FileChangesSubscription {
         };
         let child_probe = check_children.then(|| resolved.join("\0"));
         watches.lock().unwrap().values().any(|watch| {
-            watch.registered
-                && watch.recursive
+            watch.delivers()
                 && watch.covers(&resolved).as_deref() == Some(path)
                 && child_probe.as_ref().is_none_or(|probe| watch.covers(probe).is_some())
         })
@@ -305,12 +319,14 @@ pub struct Watcher {
     /// The thread `queue_watch` and `queue_unwatch` hand their requests to, started by the first.
     queue: Option<Sender<Queued>>,
     pending: VecDeque<Queued>,
+    /// The queued requests the queue thread has not finished.
+    unfinished: Arc<AtomicUsize>,
 }
 
 /// A request for the watcher's queue thread, run in the order it was queued.
 enum Queued {
     Watch { id: u64, path: PathBuf, recursive: bool, excludes: Vec<String> },
-    Unwatch(u64),
+    Unwatch(Vec<u64>),
     /// Answered once every request queued before it has run.
     Flush(Sender<()>),
 }
@@ -335,14 +351,37 @@ type Errors = Mutex<ErrorReport>;
 #[derive(Default)]
 struct ErrorReport {
     on_error: Option<OnError>,
+    /// The watcher is dropped, and a walk still running for it ends.
+    dropped: bool,
     /// parcelWatcher.ts `enospcErrorLogged`.
     limit_reported: bool,
     /// An error without a path, the whole backend's: notify's inotify loop reports a failing read on every turn.
     backend_error_reported: bool,
     /// Some watch failed, so a change can stay unheard from then on.
     failed: bool,
-    /// The events notify handed over so far, those that say events were lost (`Flag::Rescan`) too.
+    /// The walks under way (`Walk`).
+    walks: usize,
+    /// The events notify handed over so far, those that say events were lost (`Flag::Rescan`) too, and the walks ended.
     heard: u64,
+}
+
+/// A walk of `watch_folders`: a change in a folder it has not reached stays unheard, so `folder_watch` is `None` until
+/// it ends, and not equal to one from before it.
+struct Walk<'a>(&'a Errors);
+
+impl<'a> Walk<'a> {
+    fn start(errors: &'a Errors) -> Self {
+        errors.lock().unwrap().walks += 1;
+        Walk(errors)
+    }
+}
+
+impl Drop for Walk<'_> {
+    fn drop(&mut self) {
+        let mut errors = self.0.lock().unwrap();
+        errors.walks -= 1;
+        errors.heard += 1;
+    }
 }
 
 /// A recursive watch that hears every change below its folder but those its `excludes` match. Two are equal when it is
@@ -359,7 +398,12 @@ pub struct FolderWatch {
 impl Drop for Watcher {
     fn drop(&mut self) {
         self.on_changes.lock().unwrap().take();
-        self.errors.lock().unwrap().on_error.take();
+        let on_error = {
+            let mut errors = self.errors.lock().unwrap();
+            errors.dropped = true;
+            errors.on_error.take()
+        };
+        drop(on_error);
         if let Some(target) = self.restart_target.get() {
             target.coverage_changed(true);
         }
@@ -378,7 +422,7 @@ impl Watcher {
         let batch_watches = watches.clone();
         let on_changes: OnChanges = Arc::new(Mutex::new(Some(Box::new(on_changes))));
         let batch_on_changes = on_changes.clone();
-        let watcher = Watcher { fs_events, watches, on_changes, errors, recursive_roots, restart_target, queue: None, pending: VecDeque::new() };
+        let watcher = Watcher { fs_events, watches, on_changes, errors, recursive_roots, restart_target, queue: None, pending: VecDeque::new(), unfinished: Arc::default() };
         let polled = watcher.polled();
         let _ = watcher.restart_target.set(polled.clone());
         std::thread::Builder::new().name("file-watcher".into()).spawn(move || deliver_batches(&receiver, &batch_watches, &batch_on_changes, &polled))?;
@@ -414,7 +458,17 @@ impl Watcher {
 
     /// `unwatch` on the queue thread, after the requests queued before it.
     pub fn queue_unwatch(&mut self, id: u64) {
-        self.send(Queued::Unwatch(id));
+        self.queue_unwatch_all(vec![id]);
+    }
+
+    /// `queue_unwatch` of watches that end together: the end of one does not start another one it covered.
+    pub fn queue_unwatch_all(&mut self, ids: Vec<u64>) {
+        self.send(Queued::Unwatch(ids));
+    }
+
+    /// Whether a queued request still runs or waits: without end behind a walk in a mount that does not answer.
+    pub fn is_busy(&self) -> bool {
+        self.unfinished.load(Ordering::SeqCst) > 0
     }
 
     fn send(&mut self, request: Queued) {
@@ -423,12 +477,13 @@ impl Watcher {
 
     fn start_queue(&self) -> std::io::Result<Sender<Queued>> {
         let (queue, requests) = channel();
-        let registrar = self.registrar();
-        std::thread::Builder::new().name("file-watcher-queue".into()).spawn(move || run_queue(&requests, &registrar))?;
+        let (registrar, unfinished) = (self.registrar(), self.unfinished.clone());
+        std::thread::Builder::new().name("file-watcher-queue".into()).spawn(move || run_queue(&requests, &registrar, &unfinished))?;
         Ok(queue)
     }
 
     fn send_with(&mut self, request: Queued, mut start: impl FnMut(&Self) -> std::io::Result<Sender<Queued>>) {
+        self.unfinished.fetch_add(1, Ordering::SeqCst);
         // Retry once. If the OS still refuses a worker, keep the requests in order for the next
         // call. A synchronous fallback could walk a whole workspace on the main thread.
         let mut next = if self.pending.is_empty() {
@@ -482,17 +537,17 @@ impl Watcher {
         self.watches.lock().unwrap().values().map(|watch| watch.root.clone()).collect()
     }
 
-    /// The recursive watch of `folder` itself while it is on and no watch of this watcher failed. Never waits: `None`
-    /// too while a walk holds the watches.
+    /// The recursive watch of `folder` itself while it has every folder below and no watch of this watcher failed. Never
+    /// waits: `None` too while another thread holds the watches.
     pub fn folder_watch(&self, folder: &Path) -> Option<FolderWatch> {
         let watches = self.watches.try_lock().ok()?;
         let (id, watch) = watches.iter().find(|(_, watch)| watch.registered && watch.recursive && watch.root == folder)?;
         let errors = self.errors.lock().unwrap();
-        (!errors.failed).then(|| FolderWatch { excludes: watch.patterns.clone(), id: *id, heard: errors.heard })
+        (!errors.failed && errors.walks == 0).then(|| FolderWatch { excludes: watch.patterns.clone(), id: *id, heard: errors.heard })
     }
 
     pub fn unwatch(&mut self, id: u64) {
-        self.registrar().unwatch(id);
+        self.registrar().unwatch(&[id]);
     }
 
     fn registrar(&self) -> Registrar {
@@ -506,12 +561,13 @@ impl Watcher {
 
 /// The queue thread: it ends with the watcher, and a request queued before the watcher went is dropped, so a
 /// replaced workspace watcher does not go on walking its folders.
-fn run_queue(requests: &Receiver<Queued>, registrar: &Registrar) {
+fn run_queue(requests: &Receiver<Queued>, registrar: &Registrar, unfinished: &AtomicUsize) {
     while let Ok(request) = requests.recv() {
         let dropped = registrar.on_changes.lock().unwrap().is_none();
         match request {
             Queued::Flush(done) => {
                 let _ = done.send(());
+                continue;
             }
             _ if dropped => {}
             Queued::Watch { id, path, recursive, excludes } => {
@@ -519,13 +575,18 @@ fn run_queue(requests: &Receiver<Queued>, registrar: &Registrar) {
                     eprintln!("[File Watcher] {}: {error}", path.display());
                 }
             }
-            Queued::Unwatch(id) => registrar.unwatch(id),
+            Queued::Unwatch(ids) => registrar.unwatch(&ids),
         }
+        unfinished.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
 impl Registrar {
     fn watch(&self, id: u64, path: &Path, recursive: bool, excludes: &[String]) -> notify::Result<()> {
+        // parcelWatcher.ts `removeDuplicateRequests`: "path is ignored entirely".
+        if recursive && excludes.iter().any(|pattern| pattern == "**") {
+            return Ok(());
+        }
         let patterns = excludes.to_vec();
         // parseWatcherPatterns: relative to the watched path, ignoring case but on Linux.
         let excludes: Vec<Glob> = excludes.iter().map(|pattern| glob::parse(pattern, glob::Options { ignore_case: !cfg!(target_os = "linux"), ..glob::Options::default() })).collect();
@@ -538,11 +599,12 @@ impl Registrar {
             self.recursive_roots.lock().unwrap().insert(id, (path.to_path_buf(), real_root.clone()));
         }
         let started = start(&mut self.fs_events.lock().unwrap(), &watches, path, &real_root, recursive, &excludes, &self.errors);
-        let mut watch = Watch { root: path.to_path_buf(), real_root, recursive, excludes, patterns, registered: false, suspended: false, missing: false };
+        let mut watch = Watch { root: path.to_path_buf(), real_root, recursive, excludes, patterns, registered: false, suspended: false, missing: false, cut_short: Arc::default() };
         watch.set(started);
         watches.insert(id, watch);
         // POLLER is locked before a watcher's watches, never after.
         drop(watches);
+        watch_folders(&self.watches, &self.fs_events, &self.errors, id, None);
         if recursive && started == Started::Registered {
             self.polled().coverage_changed(false);
         }
@@ -552,23 +614,27 @@ impl Registrar {
         Ok(())
     }
 
-    fn unwatch(&self, id: u64) {
+    fn unwatch(&self, ids: &[u64]) {
         let mut watches = self.watches.lock().unwrap();
         // Under `watches`: `resume_appeared` inserts the root again while it holds them.
-        self.recursive_roots.lock().unwrap().remove(&id);
-        let Some(watch) = watches.remove(&id) else { return };
-        if !watch.registered {
+        self.recursive_roots.lock().unwrap().retain(|id, _| !ids.contains(id));
+        let removed: Vec<Watch> = ids.iter().filter_map(|id| watches.remove(id)).filter(|watch| watch.registered).collect();
+        drop(watches);
+        if removed.is_empty() {
             return;
         }
-        drop(watches);
-        unwatch_folders(&self.watches, &self.fs_events, &watch);
-        // The watches below this one's path get their own place in the stream.
+        for watch in &removed {
+            unwatch_folders(&self.watches, &self.fs_events, watch);
+        }
+        // The watches below their paths get their own place in the stream.
         let mut watches = self.watches.lock().unwrap();
         let mut fs_events = self.fs_events.lock().unwrap();
-        let mut uncovered: Vec<u64> = watches.iter().filter(|(_, other)| !other.registered && !other.suspended).map(|(id, _)| *id).collect();
+        // A recursive one also gives inotify slots back, for the folders the limit refused.
+        let recursive = removed.iter().any(|watch| watch.recursive);
+        let mut uncovered: Vec<u64> = watches.iter().filter(|(_, other)| !other.registered && (!other.suspended || recursive && !other.missing)).map(|(id, _)| *id).collect();
         uncovered.sort_by_key(|id| watches[id].real_root.as_os_str().len());
         let mut suspended = false;
-        for id in uncovered {
+        for &id in &uncovered {
             let other = &watches[&id];
             let started = start(&mut fs_events, &watches, &other.root.clone(), &other.real_root.clone(), other.recursive, &other.excludes, &self.errors);
             // One whose path is gone meanwhile is suspended, as parcelWatcher.ts `removeDuplicateRequests` and
@@ -576,9 +642,15 @@ impl Registrar {
             watches.get_mut(&id).expect("listed above").set(started);
             suspended |= started.is_suspended();
         }
+        if recursive {
+            uncovered.extend(watches.iter().filter(|(_, other)| other.cut_short.swap(false, Ordering::Relaxed)).map(|(id, _)| *id));
+        }
         drop(fs_events);
         drop(watches);
-        if watch.recursive {
+        for id in uncovered {
+            watch_folders(&self.watches, &self.fs_events, &self.errors, id, None);
+        }
+        if recursive {
             self.polled().coverage_changed(false);
         }
         if suspended && let Err(error) = poll_suspended(self.polled()) {
@@ -669,30 +741,31 @@ fn resume_appeared(polled: &Polled) -> bool {
     else {
         return false;
     };
-    let mut watches = watches.lock().unwrap();
+    let mut locked = watches.lock().unwrap();
     let mut appeared = Vec::new();
-    for (id, watch) in watches.iter_mut().filter(|(_, watch)| watch.suspended) {
+    for (id, watch) in locked.iter_mut().filter(|(_, watch)| watch.suspended) {
         let missing = std::fs::metadata(&watch.root).is_err();
         if watch.missing && !missing {
             appeared.push(*id);
         }
         watch.missing = missing;
     }
-    appeared.sort_by_key(|id| watches[id].root.as_os_str().len());
-    let mut fs_events = fs_events.lock().unwrap();
+    appeared.sort_by_key(|id| locked[id].root.as_os_str().len());
     let mut added = Vec::new();
     let mut restored_coverage = false;
-    for id in appeared {
+    for &id in &appeared {
         // A path a registered recursive watch covers now: that watch has delivered its `Added`.
-        let started = restart_watch(&mut fs_events, &mut watches, id, &errors, &recursive_roots);
-        restored_coverage |= started == Started::Registered && watches[&id].recursive;
+        let started = restart_watch(&mut fs_events.lock().unwrap(), &mut locked, id, &errors, &recursive_roots);
+        restored_coverage |= started == Started::Registered && locked[&id].recursive;
         if started != Started::Covered {
-            added.push(Change { path: watches[&id].root.clone(), kind: ChangeType::Added });
+            added.push(Change { path: locked[&id].root.clone(), kind: ChangeType::Added });
         }
     }
-    drop(fs_events);
-    let polling = watches.values().any(|watch| watch.suspended);
-    drop(watches);
+    let polling = locked.values().any(|watch| watch.suspended);
+    drop(locked);
+    for id in appeared {
+        watch_folders(&watches, &fs_events, &errors, id, None);
+    }
     if restored_coverage {
         polled.coverage_changed(false);
     }
@@ -790,10 +863,7 @@ fn start(fs_events: &mut Backend, watches: &HashMap<u64, Watch>, root: &Path, re
     if recursive && !metadata.is_dir() {
         return Started::Suspended { missing: false };
     }
-    if one_folder_at_a_time(recursive, excludes) {
-        return start_filtered(fs_events, watches, root, excludes, errors);
-    }
-    match register(fs_events, root, recursive, errors) {
+    match register(fs_events, root, recursive, excludes, errors) {
         Ok(()) => Started::Registered,
         Err(error) => {
             eprintln!("[File Watcher] {}: {error}", root.display());
@@ -802,88 +872,121 @@ fn start(fs_events: &mut Backend, watches: &HashMap<u64, Watch>, root: &Path, re
     }
 }
 
-/// parcelWatcher.ts's inotify backend: the root is watched flat, then every folder below it that the excludes keep, so
-/// an excluded folder and its tree take no watch (issue 301).
-fn start_filtered(fs_events: &mut Backend, watches: &HashMap<u64, Watch>, root: &Path, excludes: &[Glob], errors: &Errors) -> Started {
-    let Err(error) = fs_events.watch(root, RecursiveMode::NonRecursive) else {
-        watch_folders(fs_events, watches, root, root, excludes, errors);
-        return Started::Registered;
-    };
-    let error = failed_watch(error, root, true);
-    report(errors, &error);
-    Started::Suspended { missing: false }
-}
+/// The most folders one request to notify holds: its thread answers each request, and other requests wait for it.
+const FOLDER_BATCH: usize = 256;
 
-/// Watches the folders below `from` (not `from` itself) that `excludes`, relative to `root`, keep, one non-recursive
-/// watch each. A watch limit stops the walk, as notify's walk does (`WalkFailure::Abort`); another folder's failure is
-/// reported and the walk goes on.
-fn watch_folders(fs_events: &mut Backend, watches: &HashMap<u64, Watch>, from: &Path, root: &Path, excludes: &[Glob], errors: &Errors) {
-    let mut pending = vec![from.to_path_buf()];
-    while let Some(dir) = pending.pop() {
-        let entries = match std::fs::read_dir(&dir) {
-            Ok(entries) => entries,
-            Err(error) => {
-                let error = failed_watch(notify::Error::io(error).add_path(dir.clone()), &dir, true);
-                report(errors, &error);
-                continue;
+/// parcelWatcher.ts's inotify backend: `start` watched the root of a filtered recursive watch flat, and this watches
+/// every folder below `from` (the root when `None`) that the excludes keep, so an excluded folder and its tree take no
+/// watch (issue 301). Does nothing for any other watch. A watch limit stops the walk, as notify's walk does
+/// (`WalkFailure::Abort`); another folder's failure is reported and the walk goes on. Returns whether the watch is newly
+/// cut short: it no longer `delivers`.
+///
+/// The caller holds none of the watcher's locks: the walk takes seconds in a large tree and does not end in a mount
+/// that does not answer, and the extension host's session waits for `watches` in `covers_flat`.
+fn watch_folders(watches: &Mutex<HashMap<u64, Watch>>, fs_events: &Mutex<Backend>, errors: &Errors, id: u64, from: Option<&Path>) -> bool {
+    let (root, excludes, cut_short) = match watches.lock().unwrap().get(&id) {
+        Some(watch) if watch.registered && one_folder_at_a_time(watch.recursive, &watch.excludes) => (watch.root.clone(), watch.excludes.clone(), watch.cut_short.clone()),
+        _ => return false,
+    };
+    let _walk = Walk::start(errors);
+    let mut found = Vec::new();
+    let mut watched = vec![from.unwrap_or(&root).to_path_buf()];
+    while !(watched.is_empty() && found.is_empty()) {
+        for dir in watched {
+            if errors.lock().unwrap().dropped {
+                return false;
             }
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let Ok(file_type) = entry.file_type() else { continue };
-            if !file_type.is_dir() {
-                continue;
-            }
-            let Ok(relative) = path.strip_prefix(root) else { continue };
-            if is_excluded_folder(excludes, &relative.to_string_lossy()) {
-                continue;
-            }
-            // Another watch's own root keeps its watch.
-            if watches.values().any(|watch| watch.registered && watch.root == path) {
-                continue;
-            }
-            match fs_events.watch(&path, RecursiveMode::NonRecursive) {
-                Ok(()) => pending.push(path),
-                Err(error) => {
-                    let error = failed_watch(error, &path, true);
-                    report(errors, &error);
-                    if is_watch_limit(&error) {
-                        return;
-                    }
+            let unreadable = |error| report(errors, &failed_watch(notify::Error::io(error).add_path(dir.clone()), &dir, true));
+            let Ok(entries) = std::fs::read_dir(&dir).map_err(unreadable) else { continue };
+            for entry in entries {
+                let Ok(entry) = entry.map_err(unreadable) else { continue };
+                if !entry.file_type().is_ok_and(|file_type| file_type.is_dir()) {
+                    continue;
+                }
+                let path = entry.path();
+                let Ok(relative) = path.strip_prefix(&root) else { continue };
+                if !is_excluded_folder(&excludes, &relative.to_string_lossy()) {
+                    found.push(path);
                 }
             }
         }
+        watched = found.split_off(found.len().saturating_sub(FOLDER_BATCH));
+        let mut fs_events = {
+            let watches = watches.lock().unwrap();
+            if !watches.get(&id).is_some_and(|watch| watch.registered) {
+                return false;
+            }
+            // notify walks below the root of an unfiltered one. One that walks its folders here can exclude some that
+            // this one keeps.
+            watched.retain(|path| !watches.values().any(|watch| watch.registered && watch.recursive && !one_folder_at_a_time(watch.recursive, &watch.excludes) && watch.root == *path));
+            // Locked before `watches` is released, so that `unwatch_folders` of this watch finds this batch.
+            fs_events.lock().unwrap()
+        };
+        if !watch_flat(&mut fs_events, &mut watched, errors) {
+            return !cut_short.swap(true, Ordering::Relaxed);
+        }
     }
+    false
+}
+
+/// Watches `folders` flat, all in one request: notify's thread answers each request, and one per folder took most of a
+/// walk. Leaves those it could watch in `folders`; returns false once the watch limit is reached.
+fn watch_flat(fs_events: &mut Backend, folders: &mut Vec<PathBuf>, errors: &Errors) -> bool {
+    let mut ops: Vec<PathOp> = folders.iter().map(PathOp::watch_non_recursive).collect();
+    while let Err(failed) = fs_events.update_paths(ops) {
+        let Some(origin) = failed.origin else {
+            report(errors, &unexpected(failed.source));
+            return false;
+        };
+        let path = origin.into_path();
+        let error = failed_watch(failed.source, &path, true);
+        report(errors, &error);
+        if is_watch_limit(&error) {
+            return false;
+        }
+        folders.retain(|folder| *folder != path);
+        ops = failed.remaining;
+    }
+    true
 }
 
 /// Watches a folder created below a filtered recursive watch, and the folders below it that its excludes keep:
-/// notify adds nothing to a flat watch's new folder (issue 301).
-fn watch_created_folder(fs_events: &mut Backend, watches: &HashMap<u64, Watch>, path: &Path, errors: &Errors) {
-    if !path.is_dir() {
-        return;
+/// notify adds nothing to a flat watch's new folder (issue 301). Returns whether a watch is newly cut short.
+fn watch_created_folder(watches: &Mutex<HashMap<u64, Watch>>, fs_events: &Mutex<Backend>, path: &Path, errors: &Errors) -> bool {
+    if !is_folder(path) {
+        return false;
     }
-    let Some((root, excludes)) = watches
-        .values()
-        .filter(|watch| watch.registered && one_folder_at_a_time(watch.recursive, &watch.excludes) && watch.covers_folder(path).is_some())
-        .max_by_key(|watch| watch.root.as_os_str().len())
-        .map(|watch| (watch.root.clone(), watch.excludes.clone()))
-    else {
-        return;
-    };
-    if watches.values().any(|watch| watch.registered && watch.root == path) {
-        return;
-    }
-    match fs_events.watch(path, RecursiveMode::NonRecursive) {
-        Ok(()) => watch_folders(fs_events, watches, path, &root, &excludes, errors),
-        Err(error) => {
-            let error = failed_watch(error, path, true);
-            report(errors, &error);
+    let (covering, mut backend) = {
+        let watches = watches.lock().unwrap();
+        if watches.values().any(|watch| watch.registered && watch.root == path) {
+            return false;
         }
+        let covering = watches.iter().filter(|(_, watch)| watch.registered && one_folder_at_a_time(watch.recursive, &watch.excludes) && watch.covers_folder(path).is_some());
+        let covering: Vec<(u64, Arc<AtomicBool>)> = covering.map(|(id, watch)| (*id, watch.cut_short.clone())).collect();
+        if covering.is_empty() {
+            return false;
+        }
+        // Before `watches` is released, as in `watch_folders`.
+        (covering, fs_events.lock().unwrap())
+    };
+    let mut created = vec![path.to_path_buf()];
+    let mut newly_cut_short = false;
+    if !watch_flat(&mut backend, &mut created, errors) {
+        for (_, cut_short) in covering {
+            newly_cut_short |= !cut_short.swap(true, Ordering::Relaxed);
+        }
+        return newly_cut_short;
     }
+    drop(backend);
+    if created.is_empty() {
+        return false;
+    }
+    // Each one walks it: they can exclude different folders.
+    for (id, _) in covering {
+        newly_cut_short |= watch_folders(watches, fs_events, errors, id, Some(path));
+    }
+    newly_cut_short
 }
-
-/// The most folders one request to notify holds: its thread answers each request, and other requests wait for it.
-const FOLDER_BATCH: usize = 256;
 
 /// Removes the registrations of a watch that has left `watches`: its root, and for a filtered recursive watch the
 /// folders below it that notify still has (issue 301). Those another watch needs stay.
@@ -959,7 +1062,9 @@ pub fn is_watch_limit(error: &WatchError) -> bool {
 /// past the limit, parcelWatcher.ts once (`enospcErrorLogged`).
 fn report(errors: &Errors, error: &notify::Error) -> bool {
     let mut errors = errors.lock().unwrap();
-    errors.failed = true;
+    // A folder deleted before it got its watch has no changes to miss.
+    let is_gone = matches!(&error.kind, notify::ErrorKind::PathNotFound) || matches!(&error.kind, notify::ErrorKind::Io(error) if error.kind() == std::io::ErrorKind::NotFound);
+    errors.failed |= !is_gone;
     if is_recursive_watch_limit(error) && std::mem::replace(&mut errors.limit_reported, true) {
         return false;
     }
@@ -969,17 +1074,14 @@ fn report(errors: &Errors, error: &notify::Error) -> bool {
     true
 }
 
-/// notify's watch of `root`; a failure is tagged as parcelWatcher.ts `startWatching` does and reported (fileService.ts
-/// `onDidWatchError` hears the returned errors too).
-fn register(fs_events: &mut Backend, root: &Path, recursive: bool, errors: &Errors) -> notify::Result<()> {
-    let Err(error) = fs_events.watch(root, mode(recursive)) else { return Ok(()) };
+/// notify's watch of `root`, flat for a watch whose folders `watch_folders` adds; a failure is tagged as
+/// parcelWatcher.ts `startWatching` does and reported (fileService.ts `onDidWatchError` hears the returned errors too).
+fn register(fs_events: &mut Backend, root: &Path, recursive: bool, excludes: &[Glob], errors: &Errors) -> notify::Result<()> {
+    let mode = if recursive && !one_folder_at_a_time(recursive, excludes) { RecursiveMode::Recursive } else { RecursiveMode::NonRecursive };
+    let Err(error) = fs_events.watch(root, mode) else { return Ok(()) };
     let error = failed_watch(error, root, recursive);
     report(errors, &error);
     Err(error)
-}
-
-fn mode(recursive: bool) -> RecursiveMode {
-    if recursive { RecursiveMode::Recursive } else { RecursiveMode::NonRecursive }
 }
 
 /// Parcel's inotify walk uses `lstat` and does not descend into symbolic links (`InotifyBackend.cc`,
@@ -1076,21 +1178,24 @@ impl Handler {
                 }
             }
         };
-        let mut watches = watches.lock().unwrap();
-        let mut fs_events = fs_events.lock().unwrap();
-        *fs_events = next;
+        let mut locked = watches.lock().unwrap();
+        let mut backend = fs_events.lock().unwrap();
+        *backend = next;
         // Also those started against the `NullWatcher` meanwhile.
-        for watch in watches.values_mut() {
+        for watch in locked.values_mut() {
             watch.registered = false;
         }
-        let mut ids: Vec<u64> = watches.keys().copied().collect();
-        ids.sort_by_key(|id| watches[id].real_root.as_os_str().len());
+        let mut ids: Vec<u64> = locked.keys().copied().collect();
+        ids.sort_by_key(|id| locked[id].real_root.as_os_str().len());
         let mut suspended = false;
-        for id in ids {
-            suspended |= restart_watch(&mut fs_events, &mut watches, id, &self.errors, &self.recursive_roots).is_suspended();
+        for &id in &ids {
+            suspended |= restart_watch(&mut backend, &mut locked, id, &self.errors, &self.recursive_roots).is_suspended();
         }
-        drop(fs_events);
-        drop(watches);
+        drop(backend);
+        drop(locked);
+        for id in ids {
+            watch_folders(&watches, &fs_events, &self.errors, id, None);
+        }
         polled.coverage_changed(false);
         if suspended {
             if let Err(error) = poll_suspended(polled.clone()) {
@@ -1187,7 +1292,7 @@ fn deliver_batches(receiver: &Receiver<Change>, watches: &Mutex<HashMap<u64, Wat
                 // A filtered recursive watch adds nothing to a new folder by itself: its watches are flat (issue 301).
                 if change.kind == ChangeType::Added
                     && watches.values().any(|watch| watch.registered && one_folder_at_a_time(watch.recursive, &watch.excludes) && watch.covers_folder(&change.path).is_some())
-                    && change.path.is_dir()
+                    && is_folder(&change.path)
                 {
                     created_folders.push(change.path.clone());
                 }
@@ -1195,14 +1300,17 @@ fn deliver_batches(receiver: &Receiver<Change>, watches: &Mutex<HashMap<u64, Wat
                     covered.push(Change { path, kind: change.kind });
                 }
             }
-            if !created_folders.is_empty()
-                && let Some(fs_events) = polled.fs_events.upgrade()
-                && let Some(errors) = polled.errors.upgrade()
-            {
-                let mut fs_events = fs_events.lock().unwrap();
-                for path in created_folders {
-                    watch_created_folder(&mut fs_events, &watches, &path, &errors);
-                }
+        }
+        if !created_folders.is_empty()
+            && let Some(fs_events) = polled.fs_events.upgrade()
+            && let Some(errors) = polled.errors.upgrade()
+        {
+            let mut newly_cut_short = false;
+            for path in created_folders {
+                newly_cut_short |= watch_created_folder(watches, &fs_events, &path, &errors);
+            }
+            if newly_cut_short {
+                polled.coverage_changed(false);
             }
         }
         if !deleted_roots.is_empty() {
@@ -2303,7 +2411,7 @@ mod tests {
 
         let watches = watcher.watches.clone();
         let walk = watches.lock().unwrap();
-        assert_eq!(watcher.folder_watch(&dir), None, "a walk holds the watches");
+        assert_eq!(watcher.folder_watch(&dir), None, "another thread holds the watches");
         drop(walk);
 
         let mut handler = handler_of(&watcher, channel().0);
@@ -2316,6 +2424,9 @@ mod tests {
         watcher.watch(3, &dir, true, &excludes).unwrap();
         assert_ne!(watcher.folder_watch(&dir).unwrap(), after_lost_events, "another watch");
 
+        let before = watcher.folder_watch(&dir);
+        report(&watcher.errors, &failed_watch(notify::Error::path_not_found(), &dir.join("deleted"), true));
+        assert_eq!(watcher.folder_watch(&dir), before, "a folder that is gone needs no watch");
         handler.handle_event(Err(notify::Error::generic("cannot watch").add_path(dir.join("sub"))));
         assert_eq!(watcher.folder_watch(&dir), None, "a folder below is not watched");
         std::fs::remove_dir_all(dir).unwrap();
@@ -2340,6 +2451,130 @@ mod tests {
         fn kind() -> notify::WatcherKind {
             notify::WatcherKind::NullWatcher
         }
+    }
+
+    /// A walk leaves folders without a watch until it ends, so until then nothing tells whether they changed.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_folder_watch_waits_for_the_walk_to_reach_every_folder() {
+        let dir = std::env::temp_dir().join(format!("files-walk-folder-watch-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        let mut watcher = Watcher::new(|_| {}).unwrap();
+        let ((reached, at_sub), (go_on, may_go_on)) = (channel(), channel::<()>());
+        let sub = dir.join("sub");
+        *watcher.fs_events.lock().unwrap() = Box::new(StubBackend(move |op: &PathOp| {
+            if op.as_path() == sub {
+                reached.send(()).unwrap();
+                may_go_on.recv().unwrap();
+            }
+            Ok(())
+        }));
+        watcher.queue_watch(1, dir.clone(), true, vec![".git/objects/**".to_owned()]);
+        at_sub.recv().unwrap();
+        assert_eq!(watcher.folder_watch(&dir), None, "its walk goes on");
+        go_on.send(()).unwrap();
+        watcher.flush();
+        let walked = watcher.folder_watch(&dir).unwrap();
+
+        std::thread::scope(|scope| {
+            scope.spawn(|| watch_folders(&watcher.watches, &watcher.fs_events, &watcher.errors, 1, None));
+            at_sub.recv().unwrap();
+            go_on.send(()).unwrap();
+        });
+        assert_ne!(watcher.folder_watch(&dir).unwrap(), walked, "a change can have gone by during the walk");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Two filtered watches share the folders both keep: each one's walk adds its own, and its end removes only those.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_recursive_watch_enters_a_folder_another_one_walks() {
+        let dir = std::env::temp_dir().join(format!("files-walk-shared-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (above, below) = (dir.join("above"), dir.join("above/below"));
+        let (only_below, only_above) = (below.join("other"), below.join("excluded"));
+        for folder in [&only_below, &only_above] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        let mut watcher = Watcher::new(|_| {}).unwrap();
+        let watched = |watcher: &Watcher| {
+            let mut watched: Vec<PathBuf> = watcher.fs_events.lock().unwrap().watched_paths().unwrap().into_iter().map(|watched| watched.path).collect();
+            watched.sort();
+            watched
+        };
+        watcher.watch(1, &below, true, &["**/excluded/**".to_owned()]).unwrap();
+        watcher.watch(2, &above, true, &["**/other/**".to_owned()]).unwrap();
+        assert_eq!(watched(&watcher), [above.clone(), below.clone(), only_above.clone(), only_below.clone()]);
+        std::fs::create_dir_all(dir.join("new/excluded")).unwrap();
+        std::fs::create_dir_all(dir.join("new/other")).unwrap();
+        std::fs::rename(dir.join("new"), below.join("new")).unwrap();
+        let moved = [below.join("new"), below.join("new/excluded"), below.join("new/other")];
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !moved.iter().all(|folder| watched(&watcher).contains(folder)) {
+            assert!(Instant::now() < deadline, "{:?}", watched(&watcher));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        watcher.unwatch(2);
+        assert_eq!(watched(&watcher), [below.clone(), below.join("new"), below.join("new/other"), only_below]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The folder below was watched through a symbolic link: the end of that watch leaves the folder to the one above.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_end_of_a_linked_watch_leaves_the_folder_to_the_one_above() {
+        let dir = std::env::temp_dir().join(format!("files-walk-linked-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (above, link) = (dir.join("above"), dir.join("link"));
+        std::fs::create_dir_all(above.join("below")).unwrap();
+        std::os::unix::fs::symlink(above.join("below"), &link).unwrap();
+        let (sender, batches) = channel();
+        let mut watcher = Watcher::new(move |batch| drop(sender.send(batch))).unwrap();
+        watcher.watch(1, &link, true, &["never".to_owned()]).unwrap();
+        watcher.watch(2, &above, true, &["never".to_owned()]).unwrap();
+        watcher.unwatch(1);
+        let written = above.join("below/a.txt");
+        std::fs::write(&written, "").unwrap();
+        let batch = batches.recv_timeout(Duration::from_secs(5));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(batch.is_ok_and(|batch| batch.iter().any(|change| change.path == written)));
+    }
+
+    /// parcelWatcher.ts `removeDuplicateRequests`: "path is ignored entirely", so it covers no watch below it.
+    #[test]
+    fn a_recursive_watch_that_excludes_everything_is_ignored() {
+        let dir = std::env::temp_dir().join(format!("files-exclude-all-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("below")).unwrap();
+        let mut watcher = Watcher::new(|_| {}).unwrap();
+        watcher.watch(1, &dir, true, &["**".to_owned()]).unwrap();
+        watcher.watch(2, &dir.join("below"), true, &["never".to_owned()]).unwrap();
+        let registered: Vec<PathBuf> = watcher.watches.lock().unwrap().values().filter(|watch| watch.registered).map(|watch| watch.root.clone()).collect();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(registered, [dir.join("below")]);
+    }
+
+    /// The end of a watch starts those it covered, but not one that ends with it.
+    #[test]
+    fn watches_that_end_together_do_not_start_each_other() {
+        let dir = std::env::temp_dir().join(format!("files-end-together-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("below")).unwrap();
+        let mut watcher = Watcher::new(|_| {}).unwrap();
+        let started = Arc::new(Mutex::new(Vec::new()));
+        let seen = started.clone();
+        *watcher.fs_events.lock().unwrap() = Box::new(StubBackend(move |op: &PathOp| {
+            if let PathOp::Watch(path, _) = op {
+                seen.lock().unwrap().push(path.clone());
+            }
+            Ok(())
+        }));
+        watcher.watch(1, &dir, true, &[]).unwrap();
+        watcher.watch(2, &dir.join("below"), true, &[]).unwrap();
+        watcher.queue_unwatch_all(vec![1, 2]);
+        assert!(watcher.roots().is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(*started.lock().unwrap(), [dir]);
     }
 
     /// The extension host's session asks `covers_flat` for each flat `$watch`, also while the window stops watching a
@@ -2420,6 +2655,242 @@ mod tests {
         assert_eq!(watched(&watcher), [dir.clone(), dir.join("a"), dir.join("a/b")]);
         std::fs::remove_dir_all(&dir).unwrap();
         std::fs::remove_dir_all(&linked).unwrap();
+    }
+
+    /// A folder inotify's limit refused, and a walk it ended, go on once another recursive watch gives its slots back.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_removed_watch_gives_its_slots_to_the_folders_the_limit_refused() {
+        let dir = std::env::temp_dir().join(format!("files-limit-slots-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for folder in ["a", "b/1", "b/2", "b/3", "c/1"] {
+            std::fs::create_dir_all(dir.join(folder)).unwrap();
+        }
+        let mut watcher = Watcher::new(|_| {}).unwrap();
+        let watched: Arc<Mutex<std::collections::BTreeSet<PathBuf>>> = Arc::default();
+        let (slots, mut free) = (watched.clone(), 4);
+        *watcher.fs_events.lock().unwrap() = Box::new(StubBackend(move |op: &PathOp| {
+            let mut slots = slots.lock().unwrap();
+            match op {
+                PathOp::Unwatch(path) => {
+                    slots.remove(path);
+                    free += 10;
+                }
+                PathOp::Watch(path, _) if !slots.contains(path) => {
+                    if free == 0 {
+                        return Err(notify::Error::new(notify::ErrorKind::MaxFilesWatch));
+                    }
+                    free -= 1;
+                    slots.insert(path.clone());
+                }
+                _ => {}
+            }
+            Ok(())
+        }));
+        for (id, folder) in [(1, "a"), (2, "b"), (3, "c")] {
+            watcher.watch(id, &dir.join(folder), true, &["never".into()]).unwrap();
+        }
+        assert_eq!(watched.lock().unwrap().len(), 4, "the limit is reached in b");
+        watcher.unwatch(1);
+        assert_eq!(*watched.lock().unwrap(), ["b", "b/1", "b/2", "b/3", "c", "c/1"].map(|folder| dir.join(folder)).into());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// parcel's inotify backend lstats: a Wine prefix's `z:` leads to `/`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_link_created_below_a_recursive_watch_is_not_entered() {
+        let dir = std::env::temp_dir().join(format!("files-created-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (root, elsewhere) = (dir.join("root"), dir.join("elsewhere"));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(elsewhere.join("sub")).unwrap();
+        let mut watcher = Watcher::new(|_| {}).unwrap();
+        watcher.watch(1, &root, true, &["never".into()]).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, root.join("link")).unwrap();
+        // Its watch shows that the batch with the link has been handled.
+        std::fs::create_dir(root.join("new")).unwrap();
+        let watched = || watcher.fs_events.lock().unwrap().watched_paths().unwrap().into_iter().map(|watched| watched.path).collect::<std::collections::BTreeSet<_>>();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !watched().contains(&root.join("new")) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(watched(), [root.clone(), root.join("new")].into());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The window drops a watcher whose walk holds back a folder that leaves, and starts another (`Watcher::is_busy`).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_walk_of_a_dropped_watcher_ends() {
+        let dir = std::env::temp_dir().join(format!("files-dropped-walk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("a/b/c")).unwrap();
+        let mut watcher = Watcher::new(|_| {}).unwrap();
+        let (walking, reached) = channel();
+        let (release, released) = channel::<()>();
+        let below = dir.join("a");
+        *watcher.fs_events.lock().unwrap() = Box::new(StubBackend(move |op: &PathOp| {
+            walking.send(op.as_path().to_path_buf()).unwrap();
+            if op.as_path() == below {
+                let _ = released.recv();
+            }
+            Ok(())
+        }));
+        watcher.queue_watch(1, dir.clone(), true, vec!["never".into()]);
+        let next = || reached.recv_timeout(Duration::from_secs(3));
+        assert_eq!((next(), next()), (Ok(dir.clone()), Ok(dir.join("a"))));
+        drop(watcher);
+        drop(release);
+        assert_eq!(next(), Err(RecvTimeoutError::Disconnected), "the walk went on");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// `Registrar::unwatch` looks for the walks to go on with under both locks, once: a walk the limit ended while it
+    /// gave slots back must be marked by the time notify is free.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_walk_the_limit_ends_is_marked_before_notify_is_free() {
+        let dir = std::env::temp_dir().join(format!("files-limit-marked-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let refused = dir.join("a");
+        std::fs::create_dir_all(&refused).unwrap();
+        let mut watcher = Watcher::new(|_| {}).unwrap();
+        let (walking, reached) = channel();
+        let (release, released) = channel::<()>();
+        let below = refused.clone();
+        *watcher.fs_events.lock().unwrap() = Box::new(StubBackend(move |op: &PathOp| {
+            if op.as_path() != below {
+                return Ok(());
+            }
+            walking.send(()).unwrap();
+            let _ = released.recv();
+            Err(notify::Error::new(notify::ErrorKind::MaxFilesWatch))
+        }));
+        let marked = |watcher: &Watcher| {
+            reached.recv_timeout(Duration::from_secs(3)).unwrap();
+            let watches = watcher.watches.lock().unwrap();
+            release.send(()).unwrap();
+            let _notify = watcher.fs_events.lock().unwrap();
+            watches[&1].cut_short.swap(false, Ordering::Relaxed)
+        };
+        watcher.queue_watch(1, dir.clone(), true, vec!["never".into()]);
+        assert!(marked(&watcher), "the first walk");
+        std::thread::scope(|scope| {
+            scope.spawn(|| watch_created_folder(&watcher.watches, &watcher.fs_events, &refused, &watcher.errors));
+            assert!(marked(&watcher), "a created folder");
+        });
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The folders below another request's flat root are this watch's own.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_recursive_watch_enters_a_folder_another_request_watches_flat() {
+        let dir = std::env::temp_dir().join(format!("files-walk-flat-root-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("a/b/c")).unwrap();
+        let mut watcher = Watcher::new(|_| {}).unwrap();
+        watcher.watch(1, &dir.join("a"), false, &[]).unwrap();
+        watcher.watch(2, &dir, true, &["never".into()]).unwrap();
+        let mut watched: Vec<PathBuf> = watcher.fs_events.lock().unwrap().watched_paths().unwrap().into_iter().map(|watched| watched.path).collect();
+        watched.sort();
+        assert_eq!(watched, [dir.clone(), dir.join("a"), dir.join("a/b"), dir.join("a/b/c")]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The extension host's session asks `covers_flat` for each flat `$watch` (git's `.git`), also while the window's
+    /// watch walks the workspace: it does not wait for notify, which a large tree or a dead mount keeps busy.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_walk_does_not_hold_back_coverage_checks() {
+        let dir = std::env::temp_dir().join(format!("files-walk-coverage-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let dot_git = dir.join(".git");
+        std::fs::create_dir_all(&dot_git).unwrap();
+        let mut watcher = Watcher::new(|_| {}).unwrap();
+        let (walking, reached) = channel();
+        let (release, released) = channel::<()>();
+        let root = dir.clone();
+        *watcher.fs_events.lock().unwrap() = Box::new(StubBackend(move |op: &PathOp| {
+            if !matches!(op, PathOp::Watch(path, _) if *path == root) {
+                walking.send(()).unwrap();
+                let _ = released.recv();
+            }
+            Ok(())
+        }));
+        let changes = FileChanges::default();
+        let subscription = changes.subscribe(|_| {});
+        watcher.queue_watch(1, dir.clone(), true, vec!["**/.git/objects/**".into()]);
+        changes.set_workspace_watcher(&watcher);
+        reached.recv_timeout(Duration::from_secs(3)).unwrap();
+        let (answer, answered) = channel();
+        std::thread::spawn(move || answer.send(subscription.covers_flat(&dot_git)));
+        let covered = answered.recv_timeout(Duration::from_secs(3));
+        drop(release);
+        assert_eq!(covered, Ok(true), "covers_flat waited for the walk");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// parcelWatcher.ts `subscribe` skips a watcher that ENOSPC failed. The session then watches for itself, once an
+    /// empty batch tells it so.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_watch_the_limit_cut_short_covers_nothing_until_it_starts_again() {
+        let dir = std::env::temp_dir().join(format!("files-limit-coverage-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (folder, created) = (dir.join("a"), dir.join("b"));
+        let file = folder.join("a.txt");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(&file, "").unwrap();
+        let mut watcher = Watcher::new(|_| {}).unwrap();
+        let refused = created.clone();
+        *watcher.fs_events.lock().unwrap() = Box::new(StubBackend(move |op: &PathOp| if op.as_path() == refused { Err(notify::Error::new(notify::ErrorKind::MaxFilesWatch)) } else { Ok(()) }));
+        let changes = FileChanges::default();
+        let (publish, published) = channel();
+        let subscription = changes.subscribe(move |batch| publish.send(batch.to_vec()).unwrap());
+        changes.set_workspace_watcher(&watcher);
+        watcher.watch(1, &dir, true, &["never".into()]).unwrap();
+        let covered = || (subscription.covers_flat(&folder), subscription.covers_file(&file));
+        assert_eq!(covered(), (true, true));
+        let _ = published.try_iter().count();
+
+        std::fs::create_dir(&created).unwrap();
+        let (sender, receiver) = channel();
+        let (watches, on_changes, polled) = (&watcher.watches, &watcher.on_changes, watcher.registrar().polled());
+        let told = std::thread::scope(|scope| {
+            scope.spawn(move || deliver_batches(&receiver, watches, on_changes, &polled));
+            sender.send(Change { path: created.clone(), kind: ChangeType::Added }).unwrap();
+            let told = published.recv_timeout(Duration::from_secs(3));
+            drop(sender);
+            told
+        });
+        assert_eq!(told, Ok(vec![]), "the session was not told");
+        assert_eq!(covered(), (false, false));
+
+        {
+            let mut watches = watcher.watches.lock().unwrap();
+            // As `Handler::restart` does: no watch is covered by itself.
+            watches.get_mut(&1).unwrap().registered = false;
+            restart_watch(&mut watcher.fs_events.lock().unwrap(), &mut watches, 1, &watcher.errors, &watcher.recursive_roots);
+        }
+        assert_eq!(covered(), (true, true));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_folder_that_fails_leaves_the_rest_of_its_batch_watched() {
+        let errors = Errors::default();
+        let paths = |names: &[&str]| names.iter().map(PathBuf::from).collect::<Vec<_>>();
+        let failing = |error: fn() -> notify::Error| {
+            let backend: Backend = Box::new(StubBackend(move |op: &PathOp| if matches!(op, PathOp::Watch(path, _) if path == Path::new("/gone")) { Err(error()) } else { Ok(()) }));
+            backend
+        };
+        let mut folders = paths(&["/a", "/gone", "/b"]);
+        assert!(watch_flat(&mut failing(notify::Error::path_not_found), &mut folders, &errors));
+        assert_eq!(folders, paths(&["/a", "/b"]));
+        let limit = || notify::Error::new(notify::ErrorKind::MaxFilesWatch);
+        assert!(!watch_flat(&mut failing(limit), &mut paths(&["/a", "/gone", "/b"]), &errors), "the limit stops the walk");
     }
 
     /// A watcher dropped while its queue waits on a walk runs none of the requests after that walk.
