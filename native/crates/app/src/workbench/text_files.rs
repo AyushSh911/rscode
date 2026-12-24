@@ -946,7 +946,7 @@ impl Workbench {
 
     /// `WorkspaceWatcher.watchWorkspace`: the folders recursively, minus `files.watcherExclude`; the changes reach
     /// `files_changed`. Called again when the folders or the settings change, it keeps the watches
-    /// that stay: a large folder takes seconds to watch again, and its changes are missed until then.
+    /// whose path and excludes stay: a large folder takes seconds to watch again, and its changes are missed until then.
     pub fn start_file_watcher(&mut self, cx: &mut Context<Self>) {
         let folders = self.folder.as_ref().map(|tree| tree.workspace.folders.as_slice()).unwrap_or_default();
         let requests = crate::extension_host_start::workspace_watches(folders, &self.settings.lock().unwrap());
@@ -965,12 +965,8 @@ impl Workbench {
         // On the watcher's queue: a recursive watch walks every folder below its root before it returns, seconds in a
         // large tree and forever in a mount that does not answer (rscode#848, rscode#1079). Ended ones first, so the
         // old and the new watches of a tree do not count against inotify's limit together (rscode#1641).
-        let mut ended: Vec<_> = self.text_files.watched_folders.extract_if(|request, _| !requests.contains(request)).collect();
-        // Deepest first: the end of a watch starts those it covered, which can be ones that end too.
-        ended.sort_by_key(|((path, _), _)| std::cmp::Reverse(path.as_os_str().len()));
-        for (_, id) in ended {
-            watcher.queue_unwatch(id);
-        }
+        let ended = self.text_files.watched_folders.extract_if(|request, _| !requests.contains(request)).map(|(_, id)| id).collect();
+        watcher.queue_unwatch_all(ended);
         for request in requests {
             if !self.text_files.watched_folders.contains_key(&request) {
                 self.text_files.next_watch += 1;
