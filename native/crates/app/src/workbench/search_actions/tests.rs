@@ -9,6 +9,7 @@ use exthost::scan::scan_extension;
 use gpui::{Modifiers, MouseButton, TestAppContext, VisualTestContext, point, px};
 use serde_json::{Value, json};
 
+use super::FILE_CHANGE_DELAY;
 use crate::host_sync::HostSync;
 use crate::languages::Languages;
 use crate::menus::MenuAction;
@@ -168,6 +169,124 @@ fn typing_searches_after_the_debounce_and_an_invalid_regex_does_not(cx: &mut Tes
     cx.run_until_parked();
     let validation = workbench.read_with(cx, |workbench, _| workbench.search.validation.clone());
     assert!(validation.is_some_and(|message| message.starts_with("Invalid regular expression: /beta(/")));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+fn folder_watch(workbench: &gpui::Entity<Workbench>, dir: &Path, cx: &mut VisualTestContext) -> Option<files::watcher::FolderWatch> {
+    workbench.read_with(cx, |workbench, _| workbench.text_files.watcher.as_ref().unwrap().folder_watch(dir))
+}
+
+/// Waits until the folder's watch is on and hears nothing more.
+fn wait_for_quiet(workbench: &gpui::Entity<Workbench>, dir: &Path, cx: &mut VisualTestContext) {
+    for _ in 0..50 {
+        let before = folder_watch(workbench, dir, cx);
+        std::thread::sleep(Duration::from_millis(300));
+        if before.is_some() && folder_watch(workbench, dir, cx) == before {
+            return cx.run_until_parked();
+        }
+    }
+    panic!("the folder never got quiet");
+}
+
+/// Writes sub/b.txt and waits until the watcher hears of it.
+fn change_file(workbench: &gpui::Entity<Workbench>, dir: &Path, cx: &mut VisualTestContext) {
+    let before = folder_watch(workbench, dir, cx);
+    std::fs::write(dir.join("sub/b.txt"), "alpha\nx alpha\n").unwrap();
+    for _ in 0..1000 {
+        if folder_watch(workbench, dir, cx) != before {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("the change was never heard of");
+}
+
+/// Searches the folder for "alph", then leaves only a.txt in the list of its files: a search for "alpha" that uses the
+/// list finds nothing in sub/b.txt.
+fn search_with_a_short_list(workbench: &gpui::Entity<Workbench>, cx: &mut VisualTestContext) {
+    run(workbench, "workbench.action.findInFiles", vec![json!({ "query": "alph", "triggerSearch": true })], cx);
+    shorten_list(workbench, cx);
+}
+
+fn shorten_list(workbench: &gpui::Entity<Workbench>, cx: &mut VisualTestContext) {
+    workbench.update(cx, |workbench, _| {
+        let last = workbench.search.last.as_mut().unwrap();
+        last.files.as_mut().expect("the search ended")[0].sort();
+        assert_eq!(last.files.replace(vec![vec!["a.txt".into()]]), Some(vec![vec!["a.txt".into(), "sub/b.txt".into()]]));
+    });
+}
+
+fn type_alpha(workbench: &gpui::Entity<Workbench>, cx: &mut VisualTestContext) {
+    workbench.update_in(cx, |workbench, window, cx| workbench.edit_search_input(SearchField::Query, |input| input.set_value("alpha".into()), window, cx));
+    cx.executor().advance_clock(Duration::from_millis(300));
+    cx.run_until_parked();
+}
+
+/// rscode#1668: a typed search reads the files the last one found, and Enter and Refresh read the folder.
+#[gpui::test]
+fn only_a_typed_search_is_narrowed_to_the_files_of_the_last_one(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = search("search-narrow", cx);
+    // The watcher's thread wakes the window from outside the test scheduler.
+    cx.executor().allow_parking();
+    workbench.update(cx, |workbench, cx| workbench.start_file_watcher(cx));
+    wait_for_quiet(&workbench, &dir, cx);
+    let (narrowed, full) = ([("a.txt".to_string(), 2)], [("a.txt".to_string(), 2), ("sub/b.txt".to_string(), 2)]);
+    search_with_a_short_list(&workbench, cx);
+    type_alpha(&workbench, cx);
+    assert_eq!(result_files(&workbench, &dir, cx), narrowed);
+
+    let set_alpha = |cx: &mut VisualTestContext| workbench.update(cx, |workbench, _| workbench.search.input_mut(SearchField::Query).value.set_value("alpha".into()));
+    search_with_a_short_list(&workbench, cx);
+    set_alpha(cx);
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(result_files(&workbench, &dir, cx), full, "Enter");
+
+    search_with_a_short_list(&workbench, cx);
+    set_alpha(cx);
+    run(&workbench, "search.action.refreshSearchResults", Vec::new(), cx);
+    assert_eq!(result_files(&workbench, &dir, cx), full, "Refresh");
+
+    search_with_a_short_list(&workbench, cx);
+    workbench.update(cx, |workbench, _| workbench.text_files.watcher = None);
+    type_alpha(&workbench, cx);
+    assert_eq!(result_files(&workbench, &dir, cx), full, "no watcher");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A changed file can match where the last search did not find it: the full search runs when one changed after the last
+/// search, while it ran, and just before the narrowed search.
+#[gpui::test]
+fn a_file_change_drops_the_files_of_the_last_search(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = search("search-narrow-change", cx);
+    cx.executor().allow_parking();
+    workbench.update(cx, |workbench, cx| workbench.start_file_watcher(cx));
+    wait_for_quiet(&workbench, &dir, cx);
+    let (narrowed, full) = ([("a.txt".to_string(), 2)], [("a.txt".to_string(), 2), ("sub/b.txt".to_string(), 2)]);
+    search_with_a_short_list(&workbench, cx);
+    change_file(&workbench, &dir, cx);
+    type_alpha(&workbench, cx);
+    assert_eq!(result_files(&workbench, &dir, cx), full, "after the last search");
+
+    wait_for_quiet(&workbench, &dir, cx);
+    workbench.update_in(cx, |workbench, window, cx| {
+        workbench.search.input_mut(SearchField::Query).value.set_value("alph".into());
+        workbench.trigger_search(true, None, window, cx);
+    });
+    change_file(&workbench, &dir, cx);
+    cx.run_until_parked();
+    shorten_list(&workbench, cx);
+    type_alpha(&workbench, cx);
+    assert_eq!(result_files(&workbench, &dir, cx), full, "while the last search ran");
+
+    wait_for_quiet(&workbench, &dir, cx);
+    search_with_a_short_list(&workbench, cx);
+    type_alpha(&workbench, cx);
+    assert_eq!(result_files(&workbench, &dir, cx), narrowed);
+    change_file(&workbench, &dir, cx);
+    cx.executor().advance_clock(FILE_CHANGE_DELAY);
+    cx.run_until_parked();
+    assert_eq!(result_files(&workbench, &dir, cx), full, "just before the narrowed search");
     std::fs::remove_dir_all(dir).unwrap();
 }
 
