@@ -607,6 +607,9 @@ mod tests {
         cx.update(|window, _| window.refresh());
         cx.run_until_parked();
 
+        cx.executor().advance_clock(std::time::Duration::from_millis(200));
+        cx.run_until_parked();
+
         // Only the second hunk remains, and staging it preserves the first hunk too.
         let staged_after_second = workbench.read_with(cx, |workbench, _| {
             let diff = workbench.editors.active_diff().unwrap();
@@ -672,6 +675,8 @@ mod tests {
         cx.update(|window, _| window.refresh());
         cx.run_until_parked();
 
+        cx.executor().advance_clock(std::time::Duration::from_millis(200));
+        cx.run_until_parked();
         let (original_text, hunk_count) = workbench.read_with(cx, |workbench, _| {
             let diff = workbench.editors.active_diff().unwrap();
             let original = workbench.editors.model(&diff.original.scheme, &diff.original.path).unwrap().document().lines.join("\n");
@@ -715,6 +720,8 @@ mod tests {
         cx.update(|window, _| window.refresh());
         cx.run_until_parked();
 
+        cx.executor().advance_clock(std::time::Duration::from_millis(200));
+        cx.run_until_parked();
         let (original_after_stale, remaining_hunks) = workbench.read_with(cx, |workbench, _| {
             let diff = workbench.editors.active_diff().unwrap();
             let original = workbench.editors.model(&diff.original.scheme, &diff.original.path).unwrap().document().lines.join("\n");

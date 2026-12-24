@@ -641,6 +641,8 @@ fn a_file_side_is_a_code_editor_that_takes_the_press_typing_and_find(cx: &mut Te
     run("cursorHomeSelect", cx);
     cx.simulate_input("two");
     cx.run_until_parked();
+    cx.executor().advance_clock(std::time::Duration::from_millis(200));
+    cx.run_until_parked();
     assert_eq!((line("b.txt", cx), changes(cx)), ("two".to_string(), 1), "the edit recomputes the file's diff");
     // The frame after an undo that drops a line lays out the floating widgets with the diff of the new line count.
     cx.simulate_keystrokes("enter");
