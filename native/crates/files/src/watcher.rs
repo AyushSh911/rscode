@@ -95,6 +95,13 @@ impl Watch {
         self.registered = started == Started::Registered;
         self.suspended = started.is_suspended();
         self.missing = started == Started::Suspended { missing: true };
+        // Its walk starts over.
+        self.cut_short.store(false, Ordering::Relaxed);
+    }
+
+    /// Whether another watch can rely on it: parcelWatcher.ts `subscribe` skips one that has failed, as ENOSPC makes it.
+    fn delivers(&self) -> bool {
+        self.registered && self.recursive && !self.cut_short.load(Ordering::Relaxed)
     }
 
     /// The event path below `root`, or `None` when the watch does not cover it.
@@ -224,7 +231,7 @@ impl FileChangesSubscription {
         if !real.is_file() {
             return false;
         }
-        watches.lock().unwrap().values().any(|watch| watch.registered && watch.recursive && watch.covers(&real).as_deref() == Some(path))
+        watches.lock().unwrap().values().any(|watch| watch.delivers() && watch.covers(&real).as_deref() == Some(path))
     }
 
     /// baseWatcher.ts `doMonitorWithExistingWatcher` and nodejsWatcherLib.ts `doWatchWithExistingWatcher`:
@@ -250,8 +257,7 @@ impl FileChangesSubscription {
         };
         let child_probe = check_children.then(|| resolved.join("\0"));
         watches.lock().unwrap().values().any(|watch| {
-            watch.registered
-                && watch.recursive
+            watch.delivers()
                 && watch.covers(&resolved).as_deref() == Some(path)
                 && child_probe.as_ref().is_none_or(|probe| watch.covers(probe).is_some())
         })
@@ -826,21 +832,22 @@ const FOLDER_BATCH: usize = 256;
 /// parcelWatcher.ts's inotify backend: `start` watched the root of a filtered recursive watch flat, and this watches
 /// every folder below `from` (the root when `None`) that the excludes keep, so an excluded folder and its tree take no
 /// watch (issue 301). Does nothing for any other watch. A watch limit stops the walk, as notify's walk does
-/// (`WalkFailure::Abort`); another folder's failure is reported and the walk goes on.
+/// (`WalkFailure::Abort`); another folder's failure is reported and the walk goes on. Returns whether the watch is newly
+/// cut short: it no longer `delivers`.
 ///
 /// The caller holds none of the watcher's locks: the walk takes seconds in a large tree and does not end in a mount
 /// that does not answer, and the extension host's session waits for `watches` in `covers_flat`.
-fn watch_folders(watches: &Mutex<HashMap<u64, Watch>>, fs_events: &Mutex<Backend>, errors: &Errors, id: u64, from: Option<&Path>) {
+fn watch_folders(watches: &Mutex<HashMap<u64, Watch>>, fs_events: &Mutex<Backend>, errors: &Errors, id: u64, from: Option<&Path>) -> bool {
     let (root, excludes, cut_short) = match watches.lock().unwrap().get(&id) {
         Some(watch) if watch.registered && one_folder_at_a_time(watch.recursive, &watch.excludes) => (watch.root.clone(), watch.excludes.clone(), watch.cut_short.clone()),
-        _ => return,
+        _ => return false,
     };
     let mut found = Vec::new();
     let mut watched = vec![from.unwrap_or(&root).to_path_buf()];
     while !(watched.is_empty() && found.is_empty()) {
         for dir in watched {
             if errors.lock().unwrap().dropped {
-                return;
+                return false;
             }
             let unreadable = |error| report(errors, &failed_watch(notify::Error::io(error).add_path(dir.clone()), &dir, true));
             let Ok(entries) = std::fs::read_dir(&dir).map_err(unreadable) else { continue };
@@ -860,7 +867,7 @@ fn watch_folders(watches: &Mutex<HashMap<u64, Watch>>, fs_events: &Mutex<Backend
         let mut fs_events = {
             let watches = watches.lock().unwrap();
             if !watches.get(&id).is_some_and(|watch| watch.registered) {
-                return;
+                return false;
             }
             // notify walks below the root of an unfiltered one. One that walks its folders here can exclude some that
             // this one keeps.
@@ -869,10 +876,10 @@ fn watch_folders(watches: &Mutex<HashMap<u64, Watch>>, fs_events: &Mutex<Backend
             fs_events.lock().unwrap()
         };
         if !watch_flat(&mut fs_events, &mut watched, errors) {
-            cut_short.store(true, Ordering::Relaxed);
-            return;
+            return !cut_short.swap(true, Ordering::Relaxed);
         }
     }
+    false
 }
 
 /// Watches `folders` flat, all in one request: notify's thread answers each request, and one per folder took most of a
@@ -897,39 +904,41 @@ fn watch_flat(fs_events: &mut Backend, folders: &mut Vec<PathBuf>, errors: &Erro
 }
 
 /// Watches a folder created below a filtered recursive watch, and the folders below it that its excludes keep:
-/// notify adds nothing to a flat watch's new folder (issue 301).
-fn watch_created_folder(watches: &Mutex<HashMap<u64, Watch>>, fs_events: &Mutex<Backend>, path: &Path, errors: &Errors) {
+/// notify adds nothing to a flat watch's new folder (issue 301). Returns whether a watch is newly cut short.
+fn watch_created_folder(watches: &Mutex<HashMap<u64, Watch>>, fs_events: &Mutex<Backend>, path: &Path, errors: &Errors) -> bool {
     if !is_folder(path) {
-        return;
+        return false;
     }
     let (covering, mut backend) = {
         let watches = watches.lock().unwrap();
         if watches.values().any(|watch| watch.registered && watch.root == path) {
-            return;
+            return false;
         }
         let covering = watches.iter().filter(|(_, watch)| watch.registered && one_folder_at_a_time(watch.recursive, &watch.excludes) && watch.covers_folder(path).is_some());
         let covering: Vec<(u64, Arc<AtomicBool>)> = covering.map(|(id, watch)| (*id, watch.cut_short.clone())).collect();
         if covering.is_empty() {
-            return;
+            return false;
         }
         // Before `watches` is released, as in `watch_folders`.
         (covering, fs_events.lock().unwrap())
     };
     let mut created = vec![path.to_path_buf()];
+    let mut newly_cut_short = false;
     if !watch_flat(&mut backend, &mut created, errors) {
         for (_, cut_short) in covering {
-            cut_short.store(true, Ordering::Relaxed);
+            newly_cut_short |= !cut_short.swap(true, Ordering::Relaxed);
         }
-        return;
+        return newly_cut_short;
     }
     drop(backend);
     if created.is_empty() {
-        return;
+        return false;
     }
     // Each one walks it: they can exclude different folders.
     for (id, _) in covering {
-        watch_folders(watches, fs_events, errors, id, Some(path));
+        newly_cut_short |= watch_folders(watches, fs_events, errors, id, Some(path));
     }
+    newly_cut_short
 }
 
 /// Removes the registrations of a watch that has left `watches`: its root, and for a filtered recursive watch the
@@ -1245,8 +1254,12 @@ fn deliver_batches(receiver: &Receiver<Change>, watches: &Mutex<HashMap<u64, Wat
             && let Some(fs_events) = polled.fs_events.upgrade()
             && let Some(errors) = polled.errors.upgrade()
         {
+            let mut newly_cut_short = false;
             for path in created_folders {
-                watch_created_folder(watches, &fs_events, &path, &errors);
+                newly_cut_short |= watch_created_folder(watches, &fs_events, &path, &errors);
+            }
+            if newly_cut_short {
+                polled.coverage_changed(false);
             }
         }
         if !deleted_roots.is_empty() {
@@ -2691,6 +2704,52 @@ mod tests {
         let covered = answered.recv_timeout(Duration::from_secs(3));
         drop(release);
         assert_eq!(covered, Ok(true), "covers_flat waited for the walk");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// parcelWatcher.ts `subscribe` skips a watcher that ENOSPC failed. The session then watches for itself, once an
+    /// empty batch tells it so.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_watch_the_limit_cut_short_covers_nothing_until_it_starts_again() {
+        let dir = std::env::temp_dir().join(format!("files-limit-coverage-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (folder, created) = (dir.join("a"), dir.join("b"));
+        let file = folder.join("a.txt");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(&file, "").unwrap();
+        let mut watcher = Watcher::new(|_| {}).unwrap();
+        let refused = created.clone();
+        *watcher.fs_events.lock().unwrap() = Box::new(StubBackend(move |op: &PathOp| if op.as_path() == refused { Err(notify::Error::new(notify::ErrorKind::MaxFilesWatch)) } else { Ok(()) }));
+        let changes = FileChanges::default();
+        let (publish, published) = channel();
+        let subscription = changes.subscribe(move |batch| publish.send(batch.to_vec()).unwrap());
+        changes.set_workspace_watcher(&watcher);
+        watcher.watch(1, &dir, true, &["never".into()]).unwrap();
+        let covered = || (subscription.covers_flat(&folder), subscription.covers_file(&file));
+        assert_eq!(covered(), (true, true));
+        let _ = published.try_iter().count();
+
+        std::fs::create_dir(&created).unwrap();
+        let (sender, receiver) = channel();
+        let (watches, on_changes, polled) = (&watcher.watches, &watcher.on_changes, watcher.registrar().polled());
+        let told = std::thread::scope(|scope| {
+            scope.spawn(move || deliver_batches(&receiver, watches, on_changes, &polled));
+            sender.send(Change { path: created.clone(), kind: ChangeType::Added }).unwrap();
+            let told = published.recv_timeout(Duration::from_secs(3));
+            drop(sender);
+            told
+        });
+        assert_eq!(told, Ok(vec![]), "the session was not told");
+        assert_eq!(covered(), (false, false));
+
+        {
+            let mut watches = watcher.watches.lock().unwrap();
+            // As `Handler::restart` does: no watch is covered by itself.
+            watches.get_mut(&1).unwrap().registered = false;
+            restart_watch(&mut watcher.fs_events.lock().unwrap(), &mut watches, 1, &watcher.errors, &watcher.recursive_roots);
+        }
+        assert_eq!(covered(), (true, true));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
