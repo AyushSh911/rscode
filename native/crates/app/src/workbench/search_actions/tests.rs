@@ -303,15 +303,24 @@ fn a_file_change_drops_the_files_of_the_last_search(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert_eq!(result_files(&workbench, &dir, cx), canceled, "a canceled search does not start again");
 
-    for (command, args) in [("search.action.cancel", Vec::new()), ("workbench.action.findInFiles", vec![json!({ "query": "beta" })])] {
+    for action in ["cancel", "draft", "setting", "replace all"] {
         wait_for_quiet(&workbench, &dir, cx);
         search_with_a_short_list(&workbench, cx);
         type_alpha(&workbench, cx);
-        run(&workbench, command, args, cx);
+        match action {
+            "cancel" => run(&workbench, "search.action.cancel", Vec::new(), cx),
+            "draft" => run(&workbench, "workbench.action.findInFiles", vec![json!({ "query": "beta" })], cx),
+            "setting" => workbench.update(cx, |workbench, _| drop(workbench.settings.lock().unwrap().update_value_derived("search.exclude", Some(&json!({ "**/none": true }))).unwrap())),
+            _ => {
+                run(&workbench, "workbench.action.findInFiles", vec![json!({ "query": "alpha", "replace": "omega" })], cx);
+                run(&workbench, "search.action.replaceAll", Vec::new(), cx);
+            }
+        }
         change_file(&workbench, &dir, cx);
         cx.executor().advance_clock(FILE_CHANGE_DELAY);
         cx.run_until_parked();
-        assert_eq!(result_files(&workbench, &dir, cx), narrowed, "{command} after the search ended");
+        let shown = if action == "replace all" { &[][..] } else { &narrowed };
+        assert_eq!(result_files(&workbench, &dir, cx), shown, "{action} after the search ended");
     }
     std::fs::remove_dir_all(dir).unwrap();
 }

@@ -905,9 +905,10 @@ impl Workbench {
             // A file written just before the search started is heard of only now, and can match outside the list.
             cx.background_executor().timer(FILE_CHANGE_DELAY).await;
             let _ = workbench.update_in(cx, |workbench, window, cx| {
-                // Find in Files can have filled in a query that nobody submitted.
-                let submitted = SearchConfiguration { show_includes_excludes: config.show_includes_excludes, ..workbench.search.configuration() } == config;
-                if submitted && !cancellation.is_cancelled() && workbench.search.last.as_ref().is_some_and(|last| last.watches != workbench.search_watches(&last.query)) {
+                let Some(last) = workbench.search.last.as_ref().filter(|_| !cancellation.is_cancelled()) else { return };
+                // Find in Files can have filled in a query that nobody submitted, or a setting can have changed.
+                let is_submitted = || workbench.text_query(&workbench.search.configuration()).is_ok_and(|query| query == last.query);
+                if last.watches != workbench.search_watches(&last.query) && is_submitted() {
                     workbench.run_search(true, false, window, cx);
                 }
             });
@@ -1427,6 +1428,10 @@ impl Workbench {
             return Outcome::done();
         }
         let (occurrences, files) = (result.count(), result.file_count());
+        // An ended search can still start again after a late file change: not over the matches to confirm.
+        if self.search.cancellation.is_none() {
+            self.search.run = None;
+        }
         let replace_value = self.search.value(SearchField::Replace).to_string();
         let message = replace_all_confirmation_message(occurrences, files, &replace_value);
         cx.spawn_in(window, async move |workbench, cx| {
