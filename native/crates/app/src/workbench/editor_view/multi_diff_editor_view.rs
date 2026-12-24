@@ -469,16 +469,20 @@ impl Workbench {
         let id = self.editors.active_tab().expect("shown above").model_id;
         let timeout = cx.spawn(async move |workbench, cx| {
             cx.background_executor().timer(OPENING_TIMEOUT).await;
-            let _ = workbench.update(cx, |workbench, cx| workbench.reveal_opened_multi_diff(id, true, cx));
+            let _ = workbench.update(cx, |workbench, cx| {
+                let Some(group) = workbench.editors.group_of_tab(id) else { return };
+                workbench.with_group(group, |workbench| workbench.reveal_opened_multi_diff(id, true, cx));
+            });
         });
-        self.active_multi_diff_mut().expect("shown above").opening = Some(Opening { reveal, waiting: true, _timeout: timeout });
+        let input = self.active_multi_diff_mut().expect("shown above");
+        input.opening = Some(Opening { reveal, cursor: input.cursor, waiting: true, _timeout: timeout });
         self.update_multi_diff_editor(cx);
         self.reveal_opened_multi_diff(id, false, cx);
         self.editors_changed(cx);
     }
 
     /// Shows an opened multi diff editor once every file has a diff or it `timed_out`, and does its reveal once the
-    /// revealed file has one (`_revealRangeOnceDiffIsComputed`), unless another editor became active.
+    /// revealed file's is up to date (`_revealRangeOnceDiffIsComputed`), unless another editor or file became active.
     pub(super) fn reveal_opened_multi_diff(&mut self, id: u32, timed_out: bool, cx: &mut Context<Self>) {
         let active = self.editors.active_tab().is_some_and(|tab| tab.model_id == id);
         let Some(input) = self.editors.multi_diffs.get_mut(&id) else { return };
@@ -488,11 +492,12 @@ impl Workbench {
         let position = |side: &Side| input.files.iter().position(|file| file.modified.as_ref() == Some(side));
         let revealed = opening.reveal.as_ref().and_then(|(side, range)| Some((position(side)?, *range)));
         cx.notify();
-        if opening.waiting || input.files.get(revealed.map_or(0, |(file, _)| file)).is_some_and(computing) {
+        if opening.waiting || input.files.get(revealed.map_or(0, |(file, _)| file)).is_some_and(|file| file.pending_diff.is_some()) {
             return;
         }
+        let moved = input.cursor != opening.cursor;
         input.opening = None;
-        if !active {
+        if !active || moved {
             return;
         }
         if let Some((file, Some(range))) = revealed {
@@ -528,7 +533,7 @@ impl Workbench {
                 let (original, modified) = (original.flatten().map(|model| model.text_model()), modified.flatten().map(|model| model.text_model()));
                 let version = |model: &Option<std::cell::Ref<TextModel>>| model.as_ref().map_or(0, |model| model.version_id);
                 let versions = (version(&original), version(&modified));
-                if let Some(delay) = next_diff(file.diff.as_ref(), &mut file.pending_diff, versions, options) {
+                if let Some(delay) = next_diff(file.diff.as_ref(), &mut file.pending_diff, versions, options, cx.background_executor().now()) {
                     let owner = DiffOwner { id, original: file.original.clone(), modified: file.modified.clone() };
                     file.pending_diff = Some(Self::start_diff(owner, versions, options, delay, cx));
                 }
@@ -1525,8 +1530,8 @@ impl Workbench {
             changes.push(change);
         }
         let context = |index: usize| -> HunkContext {
-            let (original, modified, change) = (file.original.clone(), modified.clone(), changes[index].clone());
-            Rc::new(move |workbench| hunk_context(workbench, original.as_ref(), &modified, &change))
+            let (original, modified, change, shown) = (file.original.clone(), modified.clone(), changes[index].clone(), computed.shown);
+            Rc::new(move |workbench| hunk_context(workbench, original.as_ref(), &modified, &change, shown))
         };
         let gutter = self.gutter(format!("multi-diff-gutter-{index}").into(), &actions, items, context, view_top, view_height, cx);
         Some(gutter.absolute().top(px(view_top)).left(px(variant.inset + original_width)).h(px(rows_height(rows, line_height, variant.placeholder_height))))

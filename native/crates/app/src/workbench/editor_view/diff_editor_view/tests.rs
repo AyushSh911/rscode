@@ -154,15 +154,104 @@ fn an_edit_made_while_a_diff_runs_moves_its_result(cx: &mut TestAppContext) {
     let (dir, workbench, _receiver, cx) = workbench_in("diff-while-running", cx);
     let (a, b) = (file_uri(&dir.join("a.txt")), file_uri(&dir.join("b.txt")));
     workbench.update_in(cx, |workbench, window, cx| drop(workbench.execute_command("_workbench.diff", vec![a, b], window, cx)));
-    let running = |cx: &mut VisualTestContext| workbench.read_with(cx, |workbench, _| workbench.editors.active_diff().is_some_and(|input| input.pending_diff.as_ref().is_some_and(|pending| pending.running)));
-    while !running(cx) {
-        assert!(cx.executor().tick(), "the first diff starts at once");
-    }
+    run_until_diffing(&workbench, cx);
     type_at(&workbench, 0, "zero\n", cx);
     cx.run_until_parked();
     assert_eq!(workbench.read_with(cx, |workbench, _| shown_changes(workbench)), (vec!["[2,3)->[3,4)".into(), "[4,4)->[5,6)".into()], false));
     let cursor = workbench.read_with(cx, |workbench, _| workbench.editors.active().unwrap().selection());
     assert_eq!(cursor, crate::editor::Selection::caret(crate::editor::Position::new(1, 0)), "the first change is not revealed under a cursor that moved");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Runs tasks until the first diff of the active diff editor computes.
+fn run_until_diffing(workbench: &gpui::Entity<Workbench>, cx: &mut VisualTestContext) {
+    while !workbench.read_with(cx, |workbench, _| workbench.editors.active_diff().is_some_and(|input| input.pending_diff.as_ref().is_some_and(|pending| pending.running))) {
+        assert!(cx.executor().tick(), "the first diff starts at once");
+    }
+}
+
+/// diffEditorViewModel.ts `debouncer`: the 200 ms of an edit made while a diff runs start with the edit, not with the
+/// end of that diff.
+#[gpui::test]
+fn the_delay_of_an_edit_made_while_a_diff_runs_starts_with_the_edit(cx: &mut TestAppContext) {
+    let (dir, workbench, _receiver, cx) = workbench_in("diff-delay-running", cx);
+    let (a, b) = (file_uri(&dir.join("a.txt")), file_uri(&dir.join("b.txt")));
+    workbench.update_in(cx, |workbench, window, cx| drop(workbench.execute_command("_workbench.diff", vec![a, b], window, cx)));
+    run_until_diffing(&workbench, cx);
+    // A diff that takes as long as this test wants.
+    let (id, options) = workbench.update(cx, |workbench, _| {
+        let id = workbench.editors.active_tab().unwrap().model_id;
+        let pending = workbench.editors.diffs.get_mut(&id).unwrap().pending_diff.as_mut().unwrap();
+        pending._task = gpui::Task::ready(());
+        (id, pending.options)
+    });
+    type_at(&workbench, 0, "zero\n", cx);
+    let wait = |milliseconds: u64, cx: &mut VisualTestContext| {
+        cx.executor().advance_clock(std::time::Duration::from_millis(milliseconds));
+        cx.run_until_parked();
+    };
+    wait(150, cx);
+    workbench.update(cx, |workbench, cx| {
+        let input = &workbench.editors.diffs[&id];
+        let owner = super::DiffOwner { id, original: Some(input.original.clone()), modified: Some(input.modified.clone()) };
+        let computed = crate::diff_editor::ComputedDiff::of("one\ntwo\nthree\nfour", "one\nTWO\nthree\ninserted\nfour", (1, 1), options);
+        workbench.diff_computed(owner, computed, cx);
+    });
+    wait(40, cx);
+    assert!(!workbench.read_with(cx, |workbench, _| shown_changes(workbench)).1, "190 ms after the edit");
+    wait(10, cx);
+    assert!(workbench.read_with(cx, |workbench, _| shown_changes(workbench)).1, "200 ms after the edit");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// a.txt of 40 lines, and b.txt with line 30 changed and one more line below it.
+fn write_a_far_change(dir: &Path) {
+    let lines: Vec<String> = (1..=40).map(|line| format!("line {line}")).collect();
+    std::fs::write(dir.join("a.txt"), lines.join("\n")).unwrap();
+    let changed: Vec<String> = lines.into_iter().map(|line| if line == "line 30" { "changed\ninserted".into() } else { line }).collect();
+    std::fs::write(dir.join("b.txt"), changed.join("\n")).unwrap();
+}
+
+/// The first line of the last selection the extension host got.
+fn sent_selection(receiver: &Receiver<HostMessage>) -> Option<Value> {
+    let sent = receiver.try_iter().filter(|message| message.method == "$acceptEditorPropertiesChanged").map(|message| message.args[1]["selections"]["selections"][0]["positionLineNumber"].clone());
+    sent.filter(|line| !line.is_null()).last()
+}
+
+/// The first diff can end after another group became active: its zones, cursor and selection are its own group's.
+#[gpui::test]
+fn a_first_diff_shows_in_its_group_after_another_one_became_active(cx: &mut TestAppContext) {
+    let (dir, workbench, receiver, cx) = workbench_in("diff-other-group", cx);
+    write_a_far_change(&dir);
+    let (a, b) = (file_uri(&dir.join("a.txt")), file_uri(&dir.join("b.txt")));
+    workbench.update_in(cx, |workbench, window, cx| drop(workbench.execute_command("_workbench.diff", vec![a, b, json!("DIFF"), json!([1, {}])], window, cx)));
+    run_until_diffing(&workbench, cx);
+    let (id, group) = workbench.read_with(cx, |workbench, _| (workbench.editors.active_tab().unwrap().model_id, workbench.editors.id));
+    workbench.update_in(cx, |workbench, window, cx| drop(workbench.execute_command("workbench.action.focusFirstEditorGroup", vec![], window, cx)));
+    receiver.try_iter().for_each(drop);
+    cx.run_until_parked();
+    workbench.read_with(cx, |workbench, _| {
+        assert_ne!(workbench.editors.id, group, "the other group stays active");
+        let input = &workbench.editors.diffs[&id];
+        assert_eq!(input.zones.len(), 1, "the fill next to the inserted line");
+        assert_eq!(input.modified_editor.as_ref().unwrap().selection(), crate::editor::Selection::caret(crate::editor::Position::new(29, 0)));
+        assert!(workbench.editors.reveal_after_layout.is_none(), "nothing is left to reveal in the active group's editor");
+    });
+    assert_eq!(sent_selection(&receiver), Some(json!(30)));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[gpui::test]
+fn an_inline_diff_editor_is_inline_while_its_first_diff_runs(cx: &mut TestAppContext) {
+    let (dir, workbench, _receiver, cx) = workbench_in("diff-inline-first", cx);
+    let (a, b) = (file_uri(&dir.join("a.txt")), file_uri(&dir.join("b.txt")));
+    workbench.update(cx, |workbench, _| workbench.settings.lock().unwrap().update_value_derived("diffEditor.renderSideBySide", Some(&json!(false))).unwrap());
+    workbench.update_in(cx, |workbench, window, cx| drop(workbench.execute_command("_workbench.diff", vec![a, b], window, cx)));
+    run_until_diffing(&workbench, cx);
+    workbench.read_with(cx, |workbench, _| {
+        let input = workbench.editors.active_diff().unwrap();
+        assert!(input.diff.is_none() && input.inline_now);
+    });
     std::fs::remove_dir_all(dir).unwrap();
 }
 

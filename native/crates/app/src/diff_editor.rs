@@ -3,7 +3,7 @@
 //! keeps both sides aligned). Drawn by `workbench/diff_editor_view.rs`.
 
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use diff::{DiffAlgorithm, DiffOptions, LineRange, LineRangeMapping, LinesDiff, RangeMapping};
 use gpui::Task;
@@ -16,7 +16,7 @@ pub mod unchanged_regions;
 use unchanged_regions::{OutlineSymbol, UnchangedDrag, UnchangedKey, UnchangedRegion};
 
 /// diffEditorViewModel.ts `debouncer`.
-const DIFF_DELAY: Duration = Duration::from_millis(200);
+pub const DIFF_DELAY: Duration = Duration::from_millis(200);
 
 /// The scheme of a diff editor's tab entry: the group keeps it as an editor without text, its `DiffInput` names the
 /// two models it shows.
@@ -176,22 +176,31 @@ fn moved_lines(range: LineRange, (start, end, new_end): (Position, Position, Pos
 
 /// A diff to come: of which versions and options, and its task, which stops when this is dropped.
 pub struct PendingDiff {
+    /// The last ones seen, which a running diff can be behind.
     pub versions: (u32, u32),
     pub options: DiffOptions,
     /// Past its delay: it finishes before the diff of a later edit starts.
     pub running: bool,
+    /// When a running diff fell behind `versions`: the delay of the next one starts there.
+    pub edited: Instant,
     pub _task: Task<()>,
 }
 
 /// After which delay a diff of the models' `versions` starts: at once the first time and after a changed option, else
 /// 200 ms after the last edit. `None` while the shown or the pending one will do.
-pub fn next_diff(shown: Option<&ComputedDiff>, pending: &mut Option<PendingDiff>, versions: (u32, u32), options: DiffOptions) -> Option<Duration> {
+pub fn next_diff(shown: Option<&ComputedDiff>, pending: &mut Option<PendingDiff>, versions: (u32, u32), options: DiffOptions, now: Instant) -> Option<Duration> {
     if shown.is_some_and(|shown| shown.versions == versions && shown.options == options) {
         *pending = None;
         return None;
     }
-    if pending.as_ref().is_some_and(|pending| pending.options == options && (pending.running || pending.versions == versions)) {
-        return None;
+    if let Some(pending) = pending.as_mut().filter(|pending| pending.options == options) {
+        if pending.versions == versions {
+            return None;
+        }
+        if pending.running {
+            (pending.versions, pending.edited) = (versions, now);
+            return None;
+        }
     }
     let edited = shown.is_some_and(|shown| shown.options == options);
     Some(if edited { DIFF_DELAY } else { Duration::ZERO })

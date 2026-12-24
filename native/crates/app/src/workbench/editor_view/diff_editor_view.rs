@@ -19,9 +19,9 @@ use crate::workbench::hover::{HoverContent, HoverOptions};
 use crate::workbench::media_preview::media_kind;
 use crate::commands::Outcome;
 use crate::diff_editor::unchanged_regions::UnchangedRegion;
-use crate::diff_editor::{ComputedDiff, CustomDiff, DIFF_EDITOR_SCHEME, DiffInput, DiffZone, PendingDiff, Side, ZoneContent, ZoneSide, additional_heights, diff_options, next_diff, range_alignment, view_zones};
+use crate::diff_editor::{ComputedDiff, CustomDiff, DIFF_DELAY, DIFF_EDITOR_SCHEME, DiffInput, DiffZone, PendingDiff, Side, ZoneContent, ZoneSide, additional_heights, diff_options, next_diff, range_alignment, view_zones};
 use crate::editor::view_zones::ZoneHeights;
-use crate::editor::{OpenEditor, Position, TEST_RESULTS_GROUP, TextDocument, VerticalReveal, expand_tabs};
+use crate::editor::{OpenEditor, Position, TextDocument, VerticalReveal, expand_tabs};
 use crate::notifications::{Action, Notification, Run, Severity};
 use crate::workbench::host_requests::{selection_range, uri_parts};
 
@@ -40,6 +40,7 @@ const INLINE_BREAKPOINT: f32 = 900.;
 const REMOVE_DIFF_LIMIT: &str = "_diffEditor.removeComputationLimit";
 
 /// Whose diff a pending one is: a diff editor's or one file's of a multi diff editor, by the tab's id and the sides.
+#[derive(Clone)]
 pub(super) struct DiffOwner {
     pub id: u32,
     pub original: Option<Side>,
@@ -241,15 +242,18 @@ impl Workbench {
     }
 
     /// textDiffEditor.ts `setInput` once the first diff is there: shows the `selection` option or, in a new editor, puts
-    /// the cursor on the first change (`revealFirstDiff`), unless it moved since the editor opened.
-    fn reveal_in_diff(&mut self, id: u32) {
+    /// the cursor on the first change (`revealFirstDiff`), unless it moved since the editor opened. Returns whether it
+    /// did.
+    fn reveal_in_diff(&mut self, id: u32) -> bool {
         let viewport = self.editors.viewport;
-        let Some(mut input) = self.editors.diffs.remove(&id) else { return };
+        let mut revealed = false;
+        let Some(mut input) = self.editors.diffs.remove(&id) else { return false };
         if let Some(computed) = &input.diff
             && let Some((selection, cursor)) = input.reveal.take()
             && let Some(editor) = self.editors.diff_modified_mut(&mut input.modified_editor, &input.modified)
             && editor.selection() == cursor
         {
+            revealed = true;
             if !selection.is_null() {
                 let (start, end) = selection_range(editor, &selection);
                 editor.move_to(start, false);
@@ -265,6 +269,7 @@ impl Workbench {
             }
         }
         self.editors.diffs.insert(id, input);
+        revealed
     }
 
     /// Starts the diff of `owner`'s models as its next one, `None` while the shown or the pending one will do.
@@ -275,9 +280,9 @@ impl Workbench {
             }
             let Ok(Some((versions, original, modified))) = workbench.update(cx, |workbench, _| workbench.diff_texts(&owner)) else { return };
             let computed = cx.background_spawn(async move { ComputedDiff::of(&original, &modified, versions, options) }).await;
-            let _ = workbench.update(cx, |workbench, cx| workbench.diff_computed(&owner, computed, cx));
+            let _ = workbench.update(cx, |workbench, cx| workbench.diff_computed(owner, computed, cx));
         });
-        PendingDiff { versions, options, running: false, _task: task }
+        PendingDiff { versions, options, running: false, edited: cx.background_executor().now(), _task: task }
     }
 
     fn diff_slot(&mut self, owner: &DiffOwner) -> Option<(&mut Option<ComputedDiff>, &mut Option<PendingDiff>)> {
@@ -308,28 +313,32 @@ impl Workbench {
         Some((versions, original, modified))
     }
 
-    /// `onDidUpdateDiff`.
-    fn diff_computed(&mut self, owner: &DiffOwner, computed: ComputedDiff, cx: &mut Context<Self>) {
+    /// `onDidUpdateDiff`, in the group of the editor, which another one can be active in place of by now.
+    pub(super) fn diff_computed(&mut self, owner: DiffOwner, computed: ComputedDiff, cx: &mut Context<Self>) {
+        let Some(group) = self.editors.group_of_tab(owner.id) else { return };
+        let id = owner.id;
         let stopped_after = computed.diff.hit_timeout.then_some(computed.options.max_computation_time_ms);
-        let Some((diff, pending)) = self.diff_slot(owner) else { return };
-        (*diff, *pending) = (Some(computed), None);
-        match self.editors.diffs.get(&owner.id).map(|input| input.embedded) {
-            Some(embedded) => {
-                // diffEditorHelper.ts: a diff the algorithm stopped early is announced with each update.
-                if let Some(limit) = stopped_after {
-                    self.prompt_diff_quit_early(limit);
-                }
-                match embedded {
-                    true => self.with_group(TEST_RESULTS_GROUP, |workbench| workbench.update_diff_editor(cx)),
-                    false => self.update_diff_editor(cx),
-                }
-                self.reveal_in_diff(owner.id);
-            }
-            None => {
-                self.update_multi_diff_editor(cx);
-                self.reveal_opened_multi_diff(owner.id, false, cx);
-            }
+        let Some((diff, pending)) = self.diff_slot(&owner) else { return };
+        if let Some(last) = pending.take().filter(|last| last.versions != computed.versions) {
+            let delay = DIFF_DELAY.saturating_sub(cx.background_executor().now() - last.edited);
+            *pending = Some(Self::start_diff(owner, last.versions, last.options, delay, cx));
         }
+        *diff = Some(computed);
+        self.with_group(group, |workbench| {
+            if !workbench.editors.diffs.contains_key(&id) {
+                workbench.update_multi_diff_editor(cx);
+                workbench.reveal_opened_multi_diff(id, false, cx);
+                return;
+            }
+            // diffEditorHelper.ts: a diff the algorithm stopped early is announced with each update.
+            if let Some(limit) = stopped_after {
+                workbench.prompt_diff_quit_early(limit);
+            }
+            workbench.update_diff_editor(cx);
+            if workbench.reveal_in_diff(id) && workbench.editors.active_tab().is_some_and(|tab| tab.model_id == id) {
+                workbench.host.send_selection(workbench.editors.diff_modified(&workbench.editors.diffs[&id]).expect("revealed above"), "api");
+            }
+        });
         cx.notify();
     }
 
@@ -370,17 +379,17 @@ impl Workbench {
                 && let (Some(original), Some(modified)) = (self.editors.model(&input.original.scheme, &input.original.path), self.editors.model(&input.modified.scheme, &input.modified.path))
             {
                 let versions = (original.text_model().version_id, modified.text_model().version_id);
-                if let Some(delay) = next_diff(input.diff.as_ref(), &mut input.pending_diff, versions, options) {
+                if let Some(delay) = next_diff(input.diff.as_ref(), &mut input.pending_diff, versions, options, cx.background_executor().now()) {
                     let owner = DiffOwner { id, original: Some(input.original.clone()), modified: Some(input.modified.clone()) };
                     input.pending_diff = Some(Self::start_diff(owner, versions, options, delay, cx));
                 }
+                input.inline_now = !side_by_side;
                 let Some(diff) = &mut input.diff else {
                     self.editors.diffs.insert(id, input);
                     continue;
                 };
                 diff.follow(Some(&original.text_model()), Some(&modified.text_model()));
                 input.update_unchanged(&original.text_model(), &modified.text_model(), hide_unchanged);
-                input.inline_now = !side_by_side;
                 let computed = input.diff.as_ref().expect("checked above");
                 let line_height = self.editors.viewport.line_height;
                 let modified_editor = self.editors.diff_modified(&input).expect("found above");

@@ -1603,7 +1603,11 @@ impl EditorGroup {
     /// The group whose side by side editor shows the secondary group `side`.
     pub fn side_group_owner(&self, side: u32) -> Option<u32> {
         let (entry, _) = self.side_by_sides.iter().find(|(_, group)| **group == side)?;
-        let owns = |editors: &[OpenEditor]| editors.iter().any(|editor| editor.model_id == *entry);
+        self.group_of_tab(*entry)
+    }
+
+    pub fn group_of_tab(&self, tab: u32) -> Option<u32> {
+        let owns = |editors: &[OpenEditor]| editors.iter().any(|editor| editor.model_id == tab);
         if owns(&self.editors) {
             return Some(self.id);
         }

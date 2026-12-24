@@ -89,6 +89,8 @@ pub struct MultiDiffInput {
 /// (multiDiffEditorInput.ts `raceTimeout(vm.waitForDiffOr1s(), 1000)`).
 pub struct Opening {
     pub reveal: Option<(Side, Option<diff::Range>)>,
+    /// The active file and line at the opening: once another one is active, nothing is revealed.
+    pub cursor: Option<(usize, usize)>,
     /// The editor is not drawn yet.
     pub waiting: bool,
     pub _timeout: gpui::Task<()>,
@@ -591,27 +593,26 @@ impl FileDiff {
     /// hideUnchangedRegionsFeature.ts: with `compact` (`compactControl`) a fully revealed region keeps its placeholder,
     /// after its top lines, to collapse it again.
     fn push_unchanged(&self, rows: &mut Vec<Row>, original_lines: LineRange, modified_lines: LineRange, compact: bool) {
-        let (original, modified, count) = (original_lines.start, modified_lines.start, original_lines.len().min(modified_lines.len()));
-        let placeholder_at = |line: usize| self.unchanged.iter().enumerate().find(|(_, region)| region.hidden_modified().start == line && (compact || !region.is_fully_revealed()));
-        let mut offset = 0;
-        while offset < count {
-            let line = modified + offset;
-            if let Some((region, hidden)) = placeholder_at(line) {
-                let lines = hidden.hidden_modified().len();
-                rows.push(Row::Hidden { region, lines });
-                if lines > 0 {
-                    offset += lines;
-                    continue;
-                }
+        let (mut original, mut modified) = (original_lines.start, modified_lines.start);
+        for (index, region) in self.unchanged.iter().enumerate() {
+            let (hidden_original, hidden_modified) = (region.hidden_original(), region.hidden_modified());
+            // A region an edit left reaching into a change shows its lines until the next diff.
+            let inside = original <= hidden_original.start && hidden_original.end <= original_lines.end && modified <= hidden_modified.start && hidden_modified.end <= modified_lines.end;
+            if !inside || (region.is_fully_revealed() && !compact) {
+                continue;
             }
-            rows.push(Row::Line { original: Some(original - 1 + offset), modified: Some(line - 1) });
-            offset += 1;
+            push_lines(rows, original..hidden_original.start, modified..hidden_modified.start);
+            rows.push(Row::Hidden { region: index, lines: hidden_modified.len() });
+            (original, modified) = (hidden_original.end, hidden_modified.end);
         }
-        if let Some((region, _)) = placeholder_at(modified + count).filter(|(_, region)| region.is_fully_revealed()) {
-            rows.push(Row::Hidden { region, lines: 0 });
-        }
-        rows.extend((original + count..original_lines.end).map(|line| Row::Line { original: Some(line - 1), modified: None }));
-        rows.extend((modified + count..modified_lines.end).map(|line| Row::Line { original: None, modified: Some(line - 1) }));
+        push_lines(rows, original..original_lines.end, modified..modified_lines.end);
+    }
+}
+
+/// The 1-based lines of both sides next to each other, then the rest of the longer side.
+fn push_lines(rows: &mut Vec<Row>, mut original: std::ops::Range<usize>, mut modified: std::ops::Range<usize>) {
+    while !original.is_empty() || !modified.is_empty() {
+        rows.push(Row::Line { original: original.next().map(|line| line - 1), modified: modified.next().map(|line| line - 1) });
     }
 }
 
@@ -671,6 +672,41 @@ mod tests {
         };
         assert_eq!(rows_after(3, "x\n"), [line(Some(0), Some(0)), line(Some(1), Some(1)), line(Some(2), Some(2)), line(Some(3), Some(3)), line(None, Some(4))]);
         assert_eq!(rows_after(0, "0\n"), [line(Some(0), Some(0)), line(None, Some(1)), line(Some(1), Some(2)), line(Some(2), Some(3)), line(Some(3), Some(4)), line(None, Some(5))]);
+    }
+
+    #[test]
+    fn each_line_has_one_place_after_an_edit_at_a_hidden_region() {
+        let text: Vec<String> = (1..=20).map(|line| format!("line {line}")).collect();
+        let changed = text.join("\n").replace("line 10", "changed");
+        // An edit from `start` to `end`, and the lines hidden after it.
+        let hidden_after = |start: (usize, usize), end: (usize, usize), typed: &str| {
+            let (original, mut modified) = (crate::editor::test_editor(&text.join("\n"), "\n"), crate::editor::test_editor(&changed, "\n"));
+            let mut file = FileDiff::new(side("/a.txt"), side("/a.txt"), None);
+            file.diff = Some(ComputedDiff::of(&text.join("\n"), &changed, (1, 1), DiffOptions::default()));
+            file.update(Some(&original.text_model()), Some(&modified.text_model()), (3, 3));
+            modified.set_selections(vec![Selection { anchor: Position::new(start.0, start.1), head: Position::new(end.0, end.1) }]);
+            modified.type_text(typed);
+            file.update(Some(&original.text_model()), Some(&modified.text_model()), (3, 3));
+            let count = modified.document().lines.len();
+            let rows = file.rows(&original.document().lines, count, true, false, &[], &[]);
+            let mut hidden = Vec::new();
+            for (side, count) in [(ZoneSide::Original, 20), (ZoneSide::Modified, count)] {
+                let regions = file.side_layout(&rows, side, &[], 18., 24.).1;
+                let shown = rows.iter().filter_map(|row| match *row {
+                    Row::Line { original, modified } => if side == ZoneSide::Original { original } else { modified },
+                    _ => None,
+                });
+                let mut lines: Vec<usize> = shown.chain(regions.iter().cloned().flatten()).collect();
+                lines.sort_unstable();
+                assert_eq!(lines, (0..count).collect::<Vec<_>>(), "{typed:?} {rows:?}");
+                hidden.push(regions);
+            }
+            hidden
+        };
+        // Five lines above the first region, which moves down.
+        assert_eq!(hidden_after((0, 0), (0, 0), "1\n2\n3\n4\n5\n")[1].len(), 2);
+        // The nine lines above the change become one: the change is where the first region hid lines.
+        assert_eq!(hidden_after((0, 0), (9, 0), "x\n"), [vec![13..20], vec![5..12]]);
     }
 
     #[test]
