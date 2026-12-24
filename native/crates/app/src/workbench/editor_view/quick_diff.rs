@@ -545,11 +545,12 @@ impl Workbench {
         let (Some(entry), Some(editor)) = (self.quick_diffs.entries.get_mut(key), self.editors.model(&key.0, &key.1)) else { return };
         let model = editor.text_model();
         if entry.shown != model.version_id {
-            match model.edits_since(entry.shown) {
-                Some(edits) => move_changes(&mut entry.changes, &mut entry.ends, edits, editor.document().lines.len()),
-                // The marks cannot follow, so the diff does not wait.
-                None => entry.versions.clear(),
+            let edits = model.edits_since(entry.shown);
+            if edits.is_none() {
+                // The marks cannot follow, so the diff does not wait; they only stay on the lines there are.
+                entry.versions.clear();
             }
+            move_changes(&mut entry.changes, &mut entry.ends, edits.into_iter().flatten(), editor.document().lines.len());
             entry.shown = model.version_id;
         }
     }
@@ -568,8 +569,9 @@ impl Workbench {
     fn quick_diff_texts(&self, key: &(String, PathBuf)) -> Option<DiffTexts> {
         let versions = self.quick_diff_versions(key)?;
         let text = |side: &Side| Some(self.editors.model(&side.scheme, &side.path)?.document().lines.join("\n"));
-        let originals = self.quick_diffs.entries[key].quick_diffs.iter().map(|quick_diff| Some((quick_diff.kind, text(&quick_diff.original)?))).collect::<Option<_>>()?;
-        let modified = text(&Side { scheme: key.0.clone(), path: key.1.clone() })?;
+        let originals: Vec<_> = self.quick_diffs.entries[key].quick_diffs.iter().map(|quick_diff| Some((quick_diff.kind, text(&quick_diff.original)?))).collect::<Option<_>>()?;
+        // Without an original there is nothing to compare the text with.
+        let modified = if originals.is_empty() { String::new() } else { text(&Side { scheme: key.0.clone(), path: key.1.clone() })? };
         Some(DiffTexts { versions, originals, modified, options: quick_diff_options(self.quick_diff_ignores_trim_whitespace()) })
     }
 
@@ -1167,6 +1169,7 @@ mod tests {
         cx.run_until_parked();
         let has_changes_before_splice = workbench.update_in(cx, |workbench, _, cx| {
             workbench.update_quick_diff(cx);
+            assert_eq!(workbench.quick_diff_texts(&("file".into(), untracked.clone())).unwrap().modified, "", "a file without an original is not copied");
             workbench.quick_diff_line_changes(workbench.editors.active().unwrap()).is_some()
         });
         assert!(!has_changes_before_splice);

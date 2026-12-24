@@ -1739,7 +1739,7 @@ What makes VS Code 1.151.0 fast is mostly that the UI thread does little: it dra
 
 - Word-based completions (`app/src/workbench/suggest_controller.rs::textual_suggest`, `$textualSuggest`): 0.9 ms of the UI thread is left for a 52,000-line file. As in suggest.ts `provideSuggestionItems`, the words are read only after the providers before them answered nothing.
 - Links (`app/src/link_computer.rs::compute_links`) and default colors (`app/src/default_document_colors.rs::compute_default_document_colors`).
-- Quick diff (`app/src/workbench/editor_view/quick_diff.rs`): one diff 200 ms after the last edit (quickDiffModel.ts `_diffDelayer`), where the port diffed on each keystroke, 6 ms for one changed line of 52,000 and 688 ms for 5,220 changed ones. Until the next diff the changes move with the edits, as quickDiffDecorator.ts's decorations do. Formatting the modified lines on save diffs the text as it is, as upstream's `getModifiedRanges` does.
+- Quick diff (`app/src/workbench/editor_view/quick_diff.rs`): one diff 200 ms after the last edit (quickDiffModel.ts `_diffDelayer`), where the port diffed on each keystroke, 6 ms for one changed line of 52,000 and 688 ms for 5,220 changed ones. Until the next diff the changes move with the edits, as quickDiffDecorator.ts's decorations do. After one action with more edits than the model's log holds (1,000) they cannot move, so the diff starts at once. Formatting the modified lines on save diffs the text as it is, as upstream's `getModifiedRanges` does.
 
 The same results with less work, each compared with the code before it on random input or on 52,000 lines of TypeScript and the 91,000 lines of the workbench's CSS. Medians on the loaded Studio, before and after in the same run:
 

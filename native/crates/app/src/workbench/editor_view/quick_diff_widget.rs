@@ -771,6 +771,7 @@ mod tests {
             workbench.editors.active_mut().unwrap().execute_edits(every_other_line, None, crate::editor::EditReason::Unknown("test")).unwrap();
             workbench.update_quick_diff(cx);
         });
+        assert_eq!(last(cx), Some((1602, 1602)), "until then the change stays on the lines there are");
         cx.run_until_parked();
         assert_eq!(last(cx), Some((1101, 1101)));
     }
