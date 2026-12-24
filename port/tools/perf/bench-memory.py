@@ -32,14 +32,15 @@ def kib(text):
     return {field[0][:-1]: int(field[1]) for field in fields if len(field) == 3 and field[2] == 'kB'}
 
 
-# {(pid, start time): (parent pid, CPU s)}; the start time tells a reused pid from its first owner. The CPU time includes
-# the children the process waited for, so a git that lived between two scans counts too.
+# {(pid, start time): (parent pid, own CPU s, CPU s of the children it waited for)}; the start time tells a reused pid from
+# its first owner. The waited-for part has a git that lived between two scans.
 def list_processes():
     listed = {}
     for path in glob.iglob('/proc/[0-9]*/stat'):
         if text := read(path):
             fields = text[text.rindex(')') + 2:].split()
-            listed[int(path.split('/')[2]), int(fields[19])] = int(fields[1]), sum(map(int, fields[11:15])) / os.sysconf('SC_CLK_TCK')
+            user, system, waited_user, waited_system = (int(field) / os.sysconf('SC_CLK_TCK') for field in fields[11:15])
+            listed[int(path.split('/')[2]), int(fields[19])] = int(fields[1]), user + system, waited_user + waited_system
     return listed
 
 
@@ -48,24 +49,17 @@ def grow(members, listed):
     members = members & listed.keys()
     while True:
         pids = {pid for pid, _ in members}
-        children = {key for key, (parent, _) in listed.items() if parent in pids} - members
+        children = {key for key, (parent, *_) in listed.items() if parent in pids} - members
         if not children:
             return members
         members |= children
 
 
-# The CPU time of the members that exited since the last scan without an ancestor that is still a member: the time of the
-# others is in that ancestor's, which waited for them or for their parent.
+# The CPU time of the members that exited since the last scan, less what the ones still there got by waiting for them.
 def orphaned_cpu(before, after):
-    pids = {pid for pid, _ in after}
-    parents = {pid: parent for (pid, _), (parent, _) in before.items()}
-
-    def waited_for(parent):
-        while parent in parents and parent not in pids:
-            parent = parents[parent]
-        return parent in pids
-
-    return sum(cpu for key, (parent, cpu) in before.items() if key not in after and not waited_for(parent))
+    exited = sum(own + waited for key, (_, own, waited) in before.items() if key not in after)
+    collected = sum(waited - before[key][2] for key, (_, _, waited) in after.items() if key in before)
+    return max(0, exited - collected)
 
 
 def ready(samples, shown):
@@ -109,7 +103,7 @@ def watch(root, cpu_log):
         members = grow(members, listed)
         before, tree = tree, {key: listed[key] for key in members}
         exited_cpu += orphaned_cpu(before, tree)
-        log.write(f'{time.time():.3f} {exited_cpu + sum(cpu for _, cpu in tree.values()):.4f}\n')
+        log.write(f'{time.time():.3f} {exited_cpu + sum(own + waited for _, own, waited in tree.values()):.4f}\n')
         status = {key: kib(read(f'/proc/{key[0]}/status')) for key in members}
         for key, fields in status.items():
             process_peaks[key] = max(process_peaks.get(key, 0), fields.get('VmHWM', 0))
@@ -140,11 +134,13 @@ def selftest():
     # git and child exit: init adopts grandchild, which stays, and an unrelated process gets git's pid.
     members = grow(members, {root: (1, 0), grandchild: (1, 0), reused: (1, 0), stranger: (1, 0)})
     assert members == {root, grandchild}
-    # root waited for child, so its own time has it. Nobody of the tree waited for grandchild.
-    assert orphaned_cpu({root: (1, 1.0), child: (10, 2.0)}, {root: (1, 3.0)}) == 0
-    assert orphaned_cpu({root: (1, 1.0), grandchild: (1, 0.5)}, {root: (1, 1.0)}) == 0.5
-    # child waited for grandchild and root for child: root's own time has both.
-    assert orphaned_cpu({root: (1, 1.0), child: (10, 2.0), grandchild: (11, 3.0)}, {root: (1, 6.0)}) == 0
+    # root waited for child. Nobody of the tree waited for grandchild.
+    assert orphaned_cpu({root: (1, 1.0, 0), child: (10, 2.0, 0)}, {root: (1, 1.0, 2.0)}) == 0
+    assert orphaned_cpu({root: (1, 1.0, 0), grandchild: (1, 0.5, 0)}, {root: (1, 1.0, 0)}) == 0.5
+    family = {root: (1, 1.0, 0), child: (10, 2.0, 0), grandchild: (11, 3.0, 0)}
+    # child waited for grandchild and root for child, then child exits without waiting for grandchild.
+    assert orphaned_cpu(family, {root: (1, 1.0, 5.0)}) == 0
+    assert orphaned_cpu(family, {root: (1, 1.0, 2.0)}) == 3.0
     # A full core until 1.0 s, then idle but for 0.1 s of work at 2.0 s: 2 s of quiet begin after that, not at 1.0 s.
     samples = [(tick * 0.05, min(tick * 0.05, 1) + min(max(tick * 0.05 - 2, 0), 0.1)) for tick in range(101)]
     quiet = ready(samples, 0.5)

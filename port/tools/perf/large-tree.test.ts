@@ -23,7 +23,7 @@ test('the tree has the asked folders and files, most of them ignored, in one com
 		expect(exitCode).toBe(0);
 		return stdout.toString();
 	};
-	run(join(import.meta.dir, 'large-tree'), 'tree', '1000', '5000');
+	run(join(import.meta.dir, 'large-tree'), 'tree', '01000', '5000');
 	expect(readdirSync(join(elsewhere, 'tree'))).toEqual([]);
 	const entries = readdirSync(tree, { recursive: true, withFileTypes: true }).filter(entry => !`${entry.parentPath}/${entry.name}`.startsWith(join(tree, '.git/')) && entry.name !== '.git');
 	const folders = entries.filter(entry => entry.isDirectory());

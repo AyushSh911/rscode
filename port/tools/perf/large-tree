@@ -4,8 +4,9 @@
 #   port/tools/perf/large-tree <new folder> [folders (225157)] [files (2200000)], at least 100 of each
 set -euo pipefail
 tree=${1:?usage: large-tree <new folder> [folders] [files]}
-folders=${2:-225157}
-files=${3:-2200000}
+# In base 10: bash reads 01000 as octal.
+folders=$((10#${2:-225157}))
+files=$((10#${3:-2200000}))
 ((folders >= 100 && files >= 100)) || {
   echo "large-tree: 1 in 100 is outside node_modules, so it takes at least 100 folders and 100 files" >&2
   exit 1
