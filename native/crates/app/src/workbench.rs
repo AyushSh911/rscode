@@ -272,6 +272,7 @@ mod text_file_editor_tracker;
 mod text_files;
 mod trusted_publishers;
 pub(crate) mod manage_stores;
+pub(crate) mod add_gitignore;
 pub(crate) mod text_model_resolver;
 mod control_characters;
 mod editor_placeholder;
@@ -1288,6 +1289,7 @@ impl Workbench {
         workbench.register_extension_management_commands();
         workbench.register_trusted_publisher_commands();
         workbench.register_manage_stores_commands();
+        workbench.register_add_gitignore_command();
         workbench.register_extension_host_commands();
         workbench.register_user_data_profile_commands();
         workbench.register_profiles_editor_commands();
