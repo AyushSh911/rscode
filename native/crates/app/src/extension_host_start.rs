@@ -308,10 +308,7 @@ pub(crate) fn workspace_watches(folders: &[WorkspaceFolder], settings: &Settings
     for folder in folders.iter().filter_map(WorkspaceFolder::local_path) {
         let excludes = settings.get_value(Some("files.watcherExclude"), &Overrides { resource: Some(folder), ..Overrides::default() });
         let excludes: Vec<String> = excludes.as_ref().and_then(|excludes| excludes.as_object()).into_iter().flatten().filter(|(_, on)| **on == true).map(|(pattern, _)| pattern.clone()).collect();
-        // parcelWatcher.ts `removeDuplicateRequests`: "path is ignored entirely".
-        if !excludes.iter().any(|pattern| pattern == "**") {
-            watched.push((folder.to_path_buf(), excludes));
-        }
+        watched.push((folder.to_path_buf(), excludes));
     }
     watched
 }

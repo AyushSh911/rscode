@@ -354,8 +354,7 @@ fn folders_that_leave_with_the_one_above_them_are_not_watched_again(cx: &mut Tes
     assert_eq!(coverage_changes, 1, "only the end of the folder above changes what is watched");
 }
 
-/// parcelWatcher.ts `removeDuplicateRequests`: a folder added above another one takes its place, so what only the one
-/// below excludes is reported.
+/// A folder added above another one reports what only the one below excludes.
 #[gpui::test]
 fn a_folder_added_above_another_one_reports_what_that_one_excludes(cx: &mut TestAppContext) {
     let root = std::env::temp_dir().join(format!("code-gpui-added-above-{}", std::process::id()));
@@ -380,30 +379,6 @@ fn a_folder_added_above_another_one_reports_what_that_one_excludes(cx: &mut Test
     let seen = std::iter::from_fn(|| reported.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())).ok()).any(|batch| batch.iter().any(|change| change.path == written));
     std::fs::remove_dir_all(&root).unwrap();
     assert!(seen, "the folder above does not report what the one below excludes");
-}
-
-/// parcelWatcher.ts `removeDuplicateRequests`: a folder that excludes everything is not watched, and leaves the watch of
-/// one below it alone.
-#[gpui::test]
-fn a_folder_that_excludes_everything_is_not_watched(cx: &mut TestAppContext) {
-    let root = std::env::temp_dir().join(format!("code-gpui-exclude-all-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
-    for folder in ["above/.vscode", "above/below"] {
-        std::fs::create_dir_all(root.join(folder)).unwrap();
-    }
-    std::fs::write(root.join("above/.vscode/settings.json"), r#"{ "files.watcherExclude": { "**": true } }"#).unwrap();
-    let file = root.join("w.code-workspace");
-    std::fs::write(&file, r#"{ "folders": [{ "path": "above/below" }] }"#).unwrap();
-    let (workbench, cx) = open_workspace(config::workspace::Workspace::open(file), root.join("user"), cx);
-    cx.executor().allow_parking();
-    let (before, after, roots) = workbench.update_in(cx, |workbench, window, cx| {
-        let before = workbench.text_files.watched_folders.clone();
-        workbench.update_workspace_folders(0, 0, vec![file_folder_to_add(root.join("above"), None)], false, window, cx).unwrap();
-        (before, workbench.text_files.watched_folders.clone(), workbench.text_files.watcher.as_ref().unwrap().roots())
-    });
-    std::fs::remove_dir_all(&root).unwrap();
-    assert_eq!(roots, [root.join("above/below")]);
-    assert_eq!(after, before, "the folder below was watched again");
 }
 
 /// workspaceWatcher.ts `onDidChangeWorkspaceFolders` and parcelWatcher.ts `doWatch`: a folder that is added or removed
