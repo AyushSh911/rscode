@@ -527,8 +527,8 @@ fn run_queue(requests: &Receiver<Queued>, registrar: &Registrar) {
 impl Registrar {
     fn watch(&self, id: u64, path: &Path, recursive: bool, excludes: &[String]) -> notify::Result<()> {
         let patterns = excludes.to_vec();
-        // parseWatcherPatterns: relative to the watched path, ignoring case as macOS does.
-        let excludes: Vec<Glob> = excludes.iter().map(|pattern| glob::parse(pattern, glob::Options { ignore_case: true, ..glob::Options::default() })).collect();
+        // parseWatcherPatterns: relative to the watched path, ignoring case but on Linux.
+        let excludes: Vec<Glob> = excludes.iter().map(|pattern| glob::parse(pattern, glob::Options { ignore_case: !cfg!(target_os = "linux"), ..glob::Options::default() })).collect();
         let real_root = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         // nodejsWatcherLib.ts `doWatchWithExistingWatcher`: notify restarts its one FSEvents stream, resolving every
         // path again, on each watch, so a language server watching thousands of files kept a core busy (issue 116).
@@ -1970,18 +1970,20 @@ mod tests {
         std::fs::create_dir_all(&src).unwrap();
         let file = src.join("file.ts");
         let excluded = src.join("excluded.ts");
+        let other_case = src.join("case.ts");
         let outside = dir.join("outside.ts");
-        for path in [&file, &excluded, &outside] {
+        for path in [&file, &excluded, &other_case, &outside] {
             std::fs::write(path, "").unwrap();
         }
         let changes = FileChanges::default();
         let subscription = changes.subscribe(|_| {});
         let mut window = Watcher::new(|_| {}).unwrap();
-        window.watch(1, &src, true, &["**/excluded.ts".into()]).unwrap();
+        window.watch(1, &src, true, &["**/excluded.ts".into(), "**/CASE.ts".into()]).unwrap();
         changes.set_workspace_watcher(&window);
         assert!(subscription.covers_file(&file));
         assert!(!subscription.covers_file(&src));
         assert!(!subscription.covers_file(&excluded));
+        assert_eq!(subscription.covers_file(&other_case), cfg!(target_os = "linux"));
         assert!(!subscription.covers_file(&outside));
         assert!(!subscription.covers_file(&src.join("missing.ts")));
         let mut replacement = Watcher::new(|_| {}).unwrap();
