@@ -290,6 +290,7 @@ mod text_input;
 mod timeline_view;
 mod title_bar_actions;
 use title_bar_actions::TITLE_BAR_LEADING_GROUP;
+mod window_title;
 mod type_navigation;
 pub(crate) mod unattended_restart;
 mod unicode_highlight;
@@ -1896,20 +1897,6 @@ impl Workbench {
         Some(editor)
     }
 
-    /// windowTitle.ts `getFullWindowTitle` with the macOS `window.title` default
-    /// `${activeEditorShort}${separator}${rootName}${separator}${folderLocation}${separator}${profileName}`, the last two
-    /// empty here, or `nameLong` when it is empty, with the title decorations.
-    pub(crate) fn window_title(&self) -> String {
-        let root_name = self.workspace().map(Workspace::label).unwrap_or_default();
-        let active_editor = self.title_editor().map(|editor| self.editor_name(editor)).unwrap_or_default();
-        let parts: Vec<_> = [active_editor, root_name].into_iter().filter(|part| !part.is_empty()).collect();
-        let title = match parts.is_empty() {
-            true => crate::product::name_long().to_string(),
-            false => parts.join(" \u{2014} "),
-        };
-        self.title_decorated(title)
-    }
-
     /// windowTitle.ts `getTitleDecorations`: "[Extension Development Host]" before the title in an extension
     /// development window.
     fn title_decorated(&self, title: String) -> String {
@@ -1919,15 +1906,22 @@ impl Workbench {
         }
     }
 
-    /// windowTitle.ts `getCommandCenterLabel` with commandCenterControl.ts `showFileName: showTabs === 'none'`: the
-    /// active editor's short title, dirty marked, else the workspace name, else "Search", after the title decorations.
+    /// windowTitle.ts `getCommandCenterLabel` with commandCenterControl.ts `showFileName: showTabs === 'none'`: a
+    /// configured window title, else the active editor's short title, dirty marked, else the workspace name, else
+    /// "Search", after the title decorations.
     fn command_center_label(&self) -> String {
-        let file_name = self.title_editor().filter(|_| self.editor_show_tabs() == "none").map(|editor| {
-            let dirty = if self.editor_shows_dirty(editor) { "\u{25cf} " } else { "" };
-            format!("{dirty}{}", self.editor_name(editor))
-        });
-        let label = file_name.or_else(|| self.workspace().map(Workspace::label)).filter(|label| !label.is_empty());
-        self.title_decorated(label.unwrap_or_else(|| crate::nls::localize_key(Some("vs/workbench/browser/parts/titlebar/windowTitle#commandCenterLabel.search"), "Search").into_owned()))
+        let label = match self.is_custom_title_format() {
+            true => Some(self.templated_title()),
+            false => {
+                let file_name = self.title_editor().filter(|_| self.editor_show_tabs() == "none").map(|editor| {
+                    let dirty = if self.editor_shows_dirty(editor) { "\u{25cf} " } else { "" };
+                    format!("{dirty}{}", self.editor_name(editor))
+                });
+                file_name.or_else(|| self.workspace().map(Workspace::label))
+            }
+        };
+        let label = label.filter(|label| !label.is_empty()).unwrap_or_else(|| crate::nls::localize_key(Some("vs/workbench/browser/parts/titlebar/windowTitle#commandCenterLabel.search"), "Search").into_owned());
+        self.title_decorated(label).replace("\r\n", "\u{23ce}").replace(['\r', '\n'], "\u{23ce}")
     }
 
     /// commandCenterControl.ts `getTooltip`; its submenu has no keybinding, so "Search {0} \u{2014} {1}".
