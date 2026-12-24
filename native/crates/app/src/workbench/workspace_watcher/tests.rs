@@ -318,6 +318,39 @@ fn a_folder_that_leaves_while_the_queue_is_busy_does_not_hold_the_others(cx: &mu
     assert!(held_back.is_empty(), "the folder that left held the others back: {held_back:?}");
 }
 
+/// The end of a watch starts those it covered, which would walk a folder that leaves in the same change.
+#[gpui::test]
+fn folders_that_leave_with_the_one_above_them_are_not_watched_again(cx: &mut TestAppContext) {
+    let root = std::env::temp_dir().join(format!("code-gpui-leave-together-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let above_and_below: Vec<_> = std::iter::once("b".to_owned()).chain((0..20).map(|n| format!("b/{n}"))).collect();
+    let folders: Vec<_> = std::iter::once("a").chain(above_and_below.iter().map(String::as_str)).collect();
+    for folder in &folders {
+        std::fs::create_dir_all(root.join(folder)).unwrap();
+    }
+    let file = root.join("w.code-workspace");
+    let folders: Vec<_> = folders.iter().map(|folder| json!({ "path": folder })).collect();
+    std::fs::write(&file, json!({ "folders": folders }).to_string()).unwrap();
+    let (workbench, cx) = open_workspace(config::workspace::Workspace::open(file), root.join("user"), cx);
+    cx.executor().allow_parking();
+    let coverage_changes = Arc::new(Mutex::new(0));
+    let counted = coverage_changes.clone();
+    let _subscription = workbench.read_with(cx, |workbench, _| {
+        workbench.text_files.watcher.as_ref().unwrap().roots();
+        workbench.file_changes.subscribe(move |batch| {
+            if batch.is_empty() {
+                *counted.lock().unwrap() += 1;
+            }
+        })
+    });
+    workbench.update_in(cx, |workbench, window, cx| {
+        workbench.update_workspace_folders(1, above_and_below.len(), Vec::new(), false, window, cx).unwrap();
+        assert_eq!(workbench.text_files.watcher.as_ref().unwrap().roots(), [root.join("a")]);
+    });
+    std::fs::remove_dir_all(&root).unwrap();
+    assert_eq!(*coverage_changes.lock().unwrap(), 1, "only the end of b changes what is watched");
+}
+
 /// workspaceWatcher.ts `onDidChangeWorkspaceFolders` and parcelWatcher.ts `doWatch`: a folder that is added or removed
 /// leaves the watches of the others alone (rscode#1641).
 #[gpui::test]

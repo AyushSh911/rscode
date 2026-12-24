@@ -954,24 +954,23 @@ impl Workbench {
         // answer. They get a new watcher.
         let leaves = self.text_files.watched_folders.keys().any(|request| !requests.contains(request));
         let is_held_back = leaves && self.text_files.watcher.as_ref().is_some_and(Watcher::is_busy);
-        if (self.text_files.watcher.is_none() || is_held_back)
-            && let Some(watcher) = self.new_file_watcher(cx)
-        {
+        if self.text_files.watcher.is_none() || is_held_back {
+            // Without one the next change tries again: the folders that leave are still in `watched_folders`.
+            let Some(watcher) = self.new_file_watcher(cx) else { return };
             self.text_files.watcher = Some(watcher);
             self.text_files.watched_folders.clear();
             self.text_files.watched_files.clear();
         }
-        let Some(watcher) = &mut self.text_files.watcher else { return };
+        let watcher = self.text_files.watcher.as_mut().expect("made above");
         // On the watcher's queue: a recursive watch walks every folder below its root before it returns, seconds in a
         // large tree and forever in a mount that does not answer (rscode#848, rscode#1079). Ended ones first, so the
         // old and the new watches of a tree do not count against inotify's limit together (rscode#1641).
-        self.text_files.watched_folders.retain(|request, id| {
-            let keep = requests.contains(request);
-            if !keep {
-                watcher.queue_unwatch(*id);
-            }
-            keep
-        });
+        let mut ended: Vec<_> = self.text_files.watched_folders.extract_if(|request, _| !requests.contains(request)).collect();
+        // Deepest first: the end of a watch starts those it covered, which can be ones that end too.
+        ended.sort_by_key(|((path, _), _)| std::cmp::Reverse(path.as_os_str().len()));
+        for (_, id) in ended {
+            watcher.queue_unwatch(id);
+        }
         for request in requests {
             if !self.text_files.watched_folders.contains_key(&request) {
                 self.text_files.next_watch += 1;
