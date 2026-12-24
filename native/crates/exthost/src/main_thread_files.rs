@@ -765,17 +765,17 @@ mod tests {
         main.take_events();
         assert!(main.watcher.as_ref().unwrap().roots().is_empty(), "fallback survived restored workspace coverage");
 
-        // FSEvents can fold an update into the file's creation. Probe until the restored
-        // watch reports an update, then require a quiet interval before the measured write.
+        // FSEvents can report an update of a new file as its creation, for half a minute. Probe until the restored
+        // watch reports the file at all, then require a quiet interval before the measured write.
         let quiet = Duration::from_millis(400);
         let deadline = std::time::Instant::now() + Duration::from_secs(30);
         let mut interval = quiet;
         let mut ready = false;
         loop {
-            assert!(deadline.saturating_duration_since(std::time::Instant::now()) >= interval, "restored watch did not settle (updated: {ready})");
+            assert!(deadline.saturating_duration_since(std::time::Instant::now()) >= interval, "restored watch did not settle (reported: {ready})");
             match main.receiver.recv_timeout(interval) {
                 Ok((_, _, batch)) => {
-                    if batch.iter().any(|change| change.path == file && change.kind == ChangeType::Updated) {
+                    if batch.iter().any(|change| change.path == file) {
                         ready = true;
                         interval = quiet;
                     }
@@ -796,7 +796,7 @@ mod tests {
         let mut deadline = std::time::Instant::now() + Duration::from_secs(3);
         while std::time::Instant::now() < deadline {
             for event in main.take_events() {
-                let hits = event["changed"].as_array().unwrap().iter().filter(|uri| **uri == wanted).count();
+                let hits = ["created", "changed"].iter().flat_map(|kind| event[*kind].as_array().unwrap()).filter(|uri| **uri == wanted).count();
                 if hits > 0 && changed == 0 {
                     deadline = std::time::Instant::now() + quiet;
                 }
