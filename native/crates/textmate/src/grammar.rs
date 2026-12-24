@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use crate::matcher::{Matcher, create_matchers};
 use crate::raw::{RawCaptures, RawGrammar, RawRule, Repository};
-use crate::rule::{Captures, END_RULE_ID, RegExpSource, RegExpSourceList, Rule, RuleKind, Scanner, WHILE_RULE_ID, escape_regexp};
+use crate::rule::{Captures, END_RULE_ID, PatternPool, RegExpSource, RegExpSourceList, Rule, RuleKind, Scanner, WHILE_RULE_ID, escape_regexp};
 
 /// textMateTokenizationSupport.ts `tokenizeEncoded`: `this._grammar.tokenizeLine2(line, state, 500)`.
 const TOKENIZE_LINE_TIME_LIMIT: Duration = Duration::from_millis(500);
@@ -108,6 +108,8 @@ pub struct Grammar {
     balanced_brackets: Vec<Matcher>,
     unbalanced_brackets: Vec<Matcher>,
     balanced_allow_any: bool,
+    /// Per grammar, as the line ids that validate a pattern's last search are.
+    patterns: PatternPool,
     next_line_id: Cell<u64>,
     /// The root scope and each scope pushed on a scope once: the tokens of every line share them, where a scope per
     /// token held 190 bytes a token (issue 116). Keyed by the parent's address, which the child keeps alive.
@@ -264,6 +266,7 @@ impl Grammar {
             balanced_brackets: matchers(&configuration.balanced_bracket_selectors),
             unbalanced_brackets: matchers(&configuration.unbalanced_bracket_selectors),
             balanced_allow_any,
+            patterns: PatternPool::default(),
             next_line_id: Cell::new(0),
             root_scopes: OnceCell::new(),
             child_scopes: RefCell::default(),
@@ -529,7 +532,7 @@ impl Grammar {
             let index = if *apply_end_pattern_last { list.items.len() - 1 } else { 0 };
             list.set_source(index, end_source.unwrap_or(&end.source));
         }
-        list.compile_ag(allow_a, allow_g)
+        list.compile_ag(allow_a, allow_g, &self.patterns)
     }
 
     fn compile_while(&self, rule_id: usize, end_source: Option<&str>, allow_a: bool, allow_g: bool) -> Result<Rc<Scanner>, onig::Error> {
@@ -544,7 +547,7 @@ impl Grammar {
         if while_.has_back_references {
             list.set_source(0, end_source.unwrap_or("\u{FFFF}"));
         }
-        list.compile_ag(allow_a, allow_g)
+        list.compile_ag(allow_a, allow_g, &self.patterns)
     }
 
     /// `collectPatterns`: a match pattern, a begin pattern, or an include's patterns, recursively.
