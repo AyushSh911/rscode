@@ -155,15 +155,15 @@ fn line_2() -> Value {
     json!({ "startLineNumber": 2, "startColumn": 1, "endLineNumber": 2, "endColumn": 1 })
 }
 
-/// Lets the second file's diff take longer than the second the editor waits for its diffs, and that second pass.
-fn hold_the_second_diff(workbench: &gpui::Entity<Workbench>, cx: &mut VisualTestContext) -> (super::DiffOwner, diff::DiffOptions) {
+/// Lets the diff of file `index` take longer than the second the editor waits for its diffs, and that second pass.
+fn hold_the_diff(workbench: &gpui::Entity<Workbench>, index: usize, cx: &mut VisualTestContext) -> (super::DiffOwner, diff::DiffOptions) {
     let pending = |workbench: &Workbench| workbench.editors.active_multi_diff().is_some_and(|input| input.files.iter().all(|file| file.pending_diff.is_some()));
     while !workbench.read_with(cx, |workbench, _| pending(workbench)) {
         assert!(cx.executor().tick(), "the diffs start at once");
     }
     let held = workbench.update(cx, |workbench, _| {
         let id = workbench.editors.active_tab().unwrap().model_id;
-        let file = &mut workbench.active_multi_diff_mut().unwrap().files[1];
+        let file = &mut workbench.active_multi_diff_mut().unwrap().files[index];
         let pending = file.pending_diff.as_mut().unwrap();
         pending._task = gpui::Task::ready(());
         (super::DiffOwner { id, key: pending.key.clone(), original: file.original.clone(), modified: file.modified.clone() }, pending.options)
@@ -179,13 +179,43 @@ fn a_reveal_of_a_file_does_not_wait_for_its_diff(cx: &mut TestAppContext) {
     let (dir, workbench, _receiver, cx) = workbench_in("multi-diff-reveal-file", cx);
     std::fs::write(dir.join("d.txt"), "alpha\nBETA").unwrap();
     open_revealing_the_second_file(&dir, &workbench, Value::Null, cx);
-    hold_the_second_diff(&workbench, cx);
+    hold_the_diff(&workbench, 1, cx);
     workbench.read_with(cx, |workbench, _| {
         let input = workbench.editors.active_multi_diff().unwrap();
         assert!(input.files[1].pending_diff.is_some());
         assert_eq!(input.cursor.unwrap().0, 1);
     });
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A file without a diff has no height yet: a reveal below it waits for one, and a scroll meanwhile ends it.
+#[gpui::test]
+fn a_reveal_waits_for_the_diffs_above_unless_the_list_scrolls(cx: &mut TestAppContext) {
+    for scrolls in [false, true] {
+        let (dir, workbench, _receiver, cx) = workbench_in(&format!("multi-diff-reveal-below-{scrolls}"), cx);
+        let text = numbered(200).join("\n");
+        std::fs::write(dir.join("b.txt"), &text).unwrap();
+        std::fs::write(dir.join("d.txt"), "alpha\nBETA").unwrap();
+        open_revealing_the_second_file(&dir, &workbench, Value::Null, cx);
+        let (owner, options) = hold_the_diff(&workbench, 0, cx);
+        workbench.update(cx, |workbench, cx| {
+            let input = workbench.active_multi_diff_mut().unwrap();
+            assert!(!input.opening.as_ref().unwrap().waiting && input.cursor.is_none(), "the list shows, the reveal waits");
+            if scrolls {
+                input.scroll_top = 1.;
+            }
+            workbench.diff_computed(owner, crate::diff_editor::ComputedDiff::of("one\ntwo\nthree\nfour", &text, (1, 1), options), cx);
+        });
+        let (cursor, scroll_top) = workbench.read_with(cx, |workbench, _| {
+            let input = workbench.editors.active_multi_diff().unwrap();
+            (input.cursor, input.scroll_top)
+        });
+        match scrolls {
+            true => assert_eq!((cursor, scroll_top), (None, 1.)),
+            false => assert!(cursor.unwrap().0 == 1 && scroll_top > 1000., "{cursor:?} at {scroll_top}"),
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }
 
 /// A list can name the same two files twice: each row gets its own diff.
@@ -208,7 +238,7 @@ fn a_late_diff_does_not_reveal_over_a_newer_navigation(cx: &mut TestAppContext) 
         let (dir, workbench, _receiver, cx) = workbench_in(&format!("multi-diff-late-{navigates}"), cx);
         std::fs::write(dir.join("d.txt"), "alpha\nBETA").unwrap();
         open_revealing_the_second_file(&dir, &workbench, line_2(), cx);
-        let (owner, options) = hold_the_second_diff(&workbench, cx);
+        let (owner, options) = hold_the_diff(&workbench, 1, cx);
         workbench.update(cx, |workbench, cx| {
             let input = workbench.active_multi_diff_mut().unwrap();
             assert!(!input.opening.as_ref().unwrap().waiting && input.cursor.is_none(), "the list shows, the reveal waits");
@@ -605,7 +635,7 @@ fn revert_block_in_a_file_reverts_its_change(cx: &mut TestAppContext) {
         let file = &workbench.editors.active_multi_diff().unwrap().files[0];
         let width = workbench.multi_diff_split(file, true).1;
         let computed = file.diff.as_ref().unwrap();
-        (width, super::super::diff_gutter::hunk_context(workbench, file.original.as_ref(), file.modified.as_ref().unwrap(), &computed.diff.changes[0], computed.shown).unwrap())
+        (width, super::super::diff_gutter::hunk_context(workbench, file.original.as_ref(), file.modified.as_ref().unwrap(), &computed.diff.changes[0], computed.versions).unwrap())
     });
     assert_eq!(width, 35.);
     // Extensions pass the arguments: ranges past the model and resources no diff editor shows change nothing.

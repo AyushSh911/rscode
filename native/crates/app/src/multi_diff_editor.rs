@@ -89,8 +89,9 @@ pub struct MultiDiffInput {
 /// (multiDiffEditorInput.ts `raceTimeout(vm.waitForDiffOr1s(), 1000)`).
 pub struct Opening {
     pub reveal: Option<(Side, Option<diff::Range>)>,
-    /// The active file and line at the opening: once another one is active, nothing is revealed.
+    /// The active file and line at the opening, and the scroll position: once one of them moved, nothing is revealed.
     pub cursor: Option<(usize, usize)>,
+    pub scroll_top: f32,
     /// The editor is not drawn yet.
     pub waiting: bool,
     pub _timeout: gpui::Task<()>,

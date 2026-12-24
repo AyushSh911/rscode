@@ -475,15 +475,15 @@ impl Workbench {
             });
         });
         let input = self.active_multi_diff_mut().expect("shown above");
-        input.opening = Some(Opening { reveal, cursor: input.cursor, waiting: true, _timeout: timeout });
+        input.opening = Some(Opening { reveal, cursor: input.cursor, scroll_top: input.scroll_top, waiting: true, _timeout: timeout });
         self.update_multi_diff_editor(cx);
         self.reveal_opened_multi_diff(id, false, cx);
         self.editors_changed(cx);
     }
 
-    /// Shows an opened multi diff editor once every file has a diff or it `timed_out`, and does its reveal once the
-    /// revealed range's file has an up to date one (`_revealRangeOnceDiffIsComputed`), unless another editor or file
-    /// became active.
+    /// Shows an opened multi diff editor once every file has a diff or it `timed_out`. Its reveal waits for the files
+    /// above, which have no height before their diffs, and a range for an up to date diff of its own file
+    /// (`_revealRangeOnceDiffIsComputed`). A scroll or another active editor or file meanwhile ends it.
     pub(super) fn reveal_opened_multi_diff(&mut self, id: u32, timed_out: bool, cx: &mut Context<Self>) {
         let active = self.editors.active_tab().is_some_and(|tab| tab.model_id == id);
         let Some(input) = self.editors.multi_diffs.get_mut(&id) else { return };
@@ -494,11 +494,12 @@ impl Workbench {
         let revealed = opening.reveal.as_ref().and_then(|(side, range)| Some((position(side)?, *range)));
         // Without a reveal the first change is shown, and a file without a range needs no diff.
         let needed = revealed.map_or(Some(0), |(file, range)| range.map(|_| file));
+        let above = revealed.map_or(0, |(file, _)| file);
         cx.notify();
-        if opening.waiting || needed.and_then(|file| input.files.get(file)).is_some_and(|file| file.pending_diff.is_some()) {
+        if opening.waiting || input.files[..above].iter().any(computing) || needed.and_then(|file| input.files.get(file)).is_some_and(|file| file.pending_diff.is_some()) {
             return;
         }
-        let moved = input.cursor != opening.cursor;
+        let moved = (input.cursor, input.scroll_top) != (opening.cursor, opening.scroll_top);
         input.opening = None;
         if !active || moved {
             return;
