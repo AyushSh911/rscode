@@ -950,17 +950,14 @@ impl Workbench {
     pub fn start_file_watcher(&mut self, cx: &mut Context<Self>) {
         let folders = self.folder.as_ref().map(|tree| tree.workspace.folders.as_slice()).unwrap_or_default();
         let mut requests = crate::extension_host_start::workspace_watches(folders, &self.settings.lock().unwrap());
-        // parcelWatcher.ts `removeDuplicateRequests`: shortest first, so a folder's watch covers those below it. A new
-        // one takes the place of theirs, which can exclude folders that it does not.
+        // parcelWatcher.ts `removeDuplicateRequests`: shortest first, so that no folder is walked before the one above it.
         requests.sort_by_key(|(path, _)| path.as_os_str().len());
-        let watched = &self.text_files.watched_folders;
-        let added: Vec<PathBuf> = requests.iter().filter(|request| !watched.contains_key(request)).map(|(path, _)| path.clone()).collect();
-        let ends = |request: &(PathBuf, Vec<String>)| !requests.contains(request) || added.iter().any(|folder| request.0.starts_with(folder));
-        // A watch that ends waits for the queue, and the others behind it: without end in a mount that does not
+        // A folder that leaves waits for the queue, and the others behind it: without end in a mount that does not
         // answer. They get a new watcher.
-        let is_held_back = watched.keys().any(ends) && self.text_files.watcher.as_ref().is_some_and(Watcher::is_busy);
+        let leaves = self.text_files.watched_folders.keys().any(|request| !requests.contains(request));
+        let is_held_back = leaves && self.text_files.watcher.as_ref().is_some_and(Watcher::is_busy);
         if self.text_files.watcher.is_none() || is_held_back {
-            // Without one the next change tries again: the watches that end are still in `watched_folders`.
+            // Without one the next change tries again: the folders that leave are still in `watched_folders`.
             let Some(watcher) = self.new_file_watcher(cx) else { return };
             self.text_files.watcher = Some(watcher);
             self.text_files.watched_folders.clear();
@@ -970,7 +967,7 @@ impl Workbench {
         // On the watcher's queue: a recursive watch walks every folder below its root before it returns, seconds in a
         // large tree and forever in a mount that does not answer (rscode#848, rscode#1079). Ended ones first, so the
         // old and the new watches of a tree do not count against inotify's limit together (rscode#1641).
-        let ended = self.text_files.watched_folders.extract_if(|request, _| ends(request)).map(|(_, id)| id).collect();
+        let ended = self.text_files.watched_folders.extract_if(|request, _| !requests.contains(request)).map(|(_, id)| id).collect();
         watcher.queue_unwatch_all(ended);
         for request in requests {
             if !self.text_files.watched_folders.contains_key(&request) {

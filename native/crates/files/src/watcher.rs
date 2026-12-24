@@ -71,6 +71,7 @@ pub fn coalesce(events: impl IntoIterator<Item = Change>) -> Vec<Change> {
     result
 }
 
+#[derive(Clone)]
 struct Watch {
     root: PathBuf,
     real_root: PathBuf,
@@ -520,6 +521,7 @@ impl Registrar {
         // parseWatcherPatterns: relative to the watched path, ignoring case as macOS does.
         let excludes: Vec<Glob> = excludes.iter().map(|pattern| glob::parse(pattern, glob::Options { ignore_case: true, ..glob::Options::default() })).collect();
         let real_root = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let took_over = recursive && self.take_over_below(&real_root);
         // nodejsWatcherLib.ts `doWatchWithExistingWatcher`: notify restarts its one FSEvents stream, resolving every
         // path again, on each watch, so a language server watching thousands of files kept a core busy (issue 116).
         let mut watches = self.watches.lock().unwrap();
@@ -537,9 +539,29 @@ impl Registrar {
             self.polled().coverage_changed(false);
         }
         if started.is_suspended() {
+            if took_over {
+                self.start_uncovered();
+            }
             poll_suspended(self.polled())?;
         }
         Ok(())
+    }
+
+    /// parcelWatcher.ts `removeDuplicateRequests`: a folder takes the place of those below it. Its walk would leave out
+    /// their trees, and with them the folders that they exclude and it does not. One that excludes nothing stays.
+    fn take_over_below(&self, real_root: &Path) -> bool {
+        let mut below = Vec::new();
+        for watch in self.watches.lock().unwrap().values_mut() {
+            let is_below = watch.real_root != real_root && watch.real_root.starts_with(real_root);
+            if is_below && watch.registered && one_folder_at_a_time(watch.recursive, &watch.excludes) {
+                watch.registered = false;
+                below.push(watch.clone());
+            }
+        }
+        for watch in &below {
+            unwatch_folders(&self.watches, &self.fs_events, watch);
+        }
+        !below.is_empty()
     }
 
     fn unwatch(&self, ids: &[u64]) {
@@ -554,7 +576,14 @@ impl Registrar {
         for watch in &removed {
             unwatch_folders(&self.watches, &self.fs_events, watch);
         }
-        // The watches below their paths get their own place in the stream.
+        self.start_uncovered();
+        if removed.iter().any(|watch| watch.recursive) {
+            self.polled().coverage_changed(false);
+        }
+    }
+
+    /// The watches that no other one covers any more get their own place in the stream.
+    fn start_uncovered(&self) {
         let mut watches = self.watches.lock().unwrap();
         let mut fs_events = self.fs_events.lock().unwrap();
         let mut uncovered: Vec<u64> = watches.iter().filter(|(_, other)| !other.registered && !other.suspended).map(|(id, _)| *id).collect();
@@ -570,9 +599,6 @@ impl Registrar {
         }
         drop(fs_events);
         drop(watches);
-        if removed.iter().any(|watch| watch.recursive) {
-            self.polled().coverage_changed(false);
-        }
         if suspended && let Err(error) = poll_suspended(self.polled()) {
             eprintln!("[File Watcher] {error}");
         }
@@ -2291,6 +2317,38 @@ mod tests {
         fn kind() -> notify::WatcherKind {
             notify::WatcherKind::NullWatcher
         }
+    }
+
+    /// parcelWatcher.ts `removeDuplicateRequests`: a folder takes the place of the one below it, but not of a symbolic
+    /// link that leads out of it. One that cannot be watched gives the place back.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_folder_takes_the_place_of_those_below_it() {
+        let dir = std::env::temp_dir().join(format!("files-take-over-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (above, below, link) = (dir.join("above"), dir.join("above/below"), dir.join("above/link"));
+        std::fs::create_dir_all(below.join("excluded")).unwrap();
+        std::fs::create_dir_all(dir.join("outside")).unwrap();
+        std::os::unix::fs::symlink(dir.join("outside"), &link).unwrap();
+        let ops_of_above = |refused: bool| {
+            let mut watcher = Watcher::new(|_| {}).unwrap();
+            let (ops, seen) = channel();
+            let root = above.clone();
+            *watcher.fs_events.lock().unwrap() = Box::new(StubBackend(move |op: &PathOp| {
+                let name = if matches!(op, PathOp::Unwatch(_)) { "unwatch" } else { "watch" };
+                ops.send((name, op.as_path().to_path_buf())).unwrap();
+                if refused && op.as_path() == root { Err(notify::Error::generic("refused")) } else { Ok(()) }
+            }));
+            watcher.watch(1, &below, true, &["**/excluded/**".to_owned()]).unwrap();
+            watcher.watch(2, &link, true, &["**/excluded/**".to_owned()]).unwrap();
+            seen.try_iter().count();
+            watcher.watch(3, &above, true, &["**/other/**".to_owned()]).unwrap();
+            seen.try_iter().collect::<Vec<_>>()
+        };
+        let (taken_over, given_back) = (ops_of_above(false), ops_of_above(true));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(taken_over, [("unwatch", below.clone()), ("watch", above.clone()), ("watch", below.clone()), ("watch", below.join("excluded"))]);
+        assert_eq!(given_back, [("unwatch", below.clone()), ("watch", above.clone()), ("watch", below)]);
     }
 
     /// The end of a watch starts those it covered, but not one that ends with it.
