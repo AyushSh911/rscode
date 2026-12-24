@@ -644,7 +644,7 @@ impl Workbench {
         let target = match self.groups_in_grid_order().get(column as usize) {
             Some(&group) if column >= 0 => group,
             _ => {
-                let has_opening = |workbench: &Self, group: u32| opening.is_some_and(|(scheme, path)| workbench.editors.group_tabs(group).0.iter().any(|editor| editor.document().is(scheme, path)));
+                let has_opening = |workbench: &Self, group: u32| opening.is_some_and(|(scheme, path)| workbench.editors.group_tabs(group).0.iter().any(|editor| editor.document().matches_tab_resource(scheme, path)));
                 let side = self.group_in_direction(direction).filter(|group| !self.editors.locked.contains(group) || has_opening(self, *group));
                 side.unwrap_or_else(|| self.add_group_beside(direction))
             }
@@ -701,7 +701,8 @@ impl Workbench {
         self.activate_group(group);
         self.editors_changed(cx);
         // editorGroupView.ts `focus` focuses the active pane: a webview editor focuses its webview.
-        let webview = self.editors.active().and_then(|editor| self.webview_panels.panels.iter().find(|panel| panel.shows(editor)));
+        // A media diff's active editor is its hidden text editor, which no preview shows over.
+        let webview = self.editors.active().and_then(|editor| self.webview_panels.panels.iter().find(|panel| panel.shows(editor))).or_else(|| self.active_media_panel());
         match webview.map(|panel| panel.handle.clone()) {
             Some(handle) => self.focus_webview_panel(&handle, window, cx),
             None => self.focus_editor_in_its_window(window, cx),
