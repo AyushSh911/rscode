@@ -609,6 +609,8 @@ pub(crate) fn open_window(request: WindowRequest, cx: &mut App) -> anyhow::Resul
 pub(crate) fn load_in_window(handle: gpui::AnyWindowHandle, request: WindowRequest, activate: bool, cx: &mut App) -> anyhow::Result<()> {
     let (prepared, _) = prepare_window(request, cx)?;
     workbench::host::replace_workbench(handle, activate, cx, |window, cx| {
+        // The window keeps the appearance it opened with; the workbench it takes now starts from this theme.
+        window.set_background_appearance(prepared.theme.window_background());
         let workbench = build_workbench(prepared, window, cx);
         // A reload leaves the window where it is, another folder brings it to the front (`relaunch_with`).
         workbench.report_startup_timings(Some(if activate { "ReopenedWindow" } else { "ReloadedWindow" }), cx);
@@ -832,7 +834,7 @@ fn prepare_window(request: WindowRequest, cx: &mut App) -> anyhow::Result<(Prepa
 /// `getNewWindowState`, a restored window's size, place and mode (`ui`), the title bar and the frame. With whether it
 /// opens minimized and whether it uses simple full screen.
 fn window_options(prepared: &PreparedWindow, ui: Option<windows_state::UiState>, cx: &mut App) -> (WindowOptions, bool, bool) {
-    let PreparedWindow { workspace, backup_folder, user_data, settings, window_decorations, extension_tests, .. } = prepared;
+    let PreparedWindow { workspace, backup_folder, user_data, settings, theme, window_decorations, extension_tests, .. } = prepared;
     // Same size as the reference capture in port/tools/reference/ref-screenshot, so pixel diffs line up.
     let mut bounds = Bounds::centered(None, size(px(1024.), px(768.)), cx);
     // A half-point origin (an odd display height, e.g. 1650 px over screen sharing) makes the drawable 1 point taller.
@@ -857,7 +859,8 @@ fn window_options(prepared: &PreparedWindow, ui: Option<windows_state::UiState>,
     let (display_id, window_bounds) = ui.and_then(|ui| windows_state::window_bounds(ui, cx)).map_or((None, default_bounds), |(display, bounds)| (Some(display), bounds));
     // window.ts `WindowMinimumSize`.
     let window_min_size = Some(size(px(400.), px(270.)));
-    let options = WindowOptions { window_bounds: Some(window_bounds), display_id, titlebar: Some(titlebar), app_owns_titlebar_drag: true, window_min_size, app_id: crate::app_icon::window_app_id(), icon: crate::app_icon::window_icon(), focus: !minimized, window_decorations: *window_decorations, ..Default::default() };
+    // KWin's ext-background-effect draws the blur under the theme's translucent colors.
+    let options = WindowOptions { window_background: theme.window_background(), window_bounds: Some(window_bounds), display_id, titlebar: Some(titlebar), app_owns_titlebar_drag: true, window_min_size, app_id: crate::app_icon::window_app_id(), icon: crate::app_icon::window_icon(), focus: !minimized, window_decorations: *window_decorations, ..Default::default() };
     (options, minimized, simple_full_screen)
 }
 
@@ -964,6 +967,7 @@ fn build_workbench(prepared: PreparedWindow, window: &mut Window, cx: &mut gpui:
         cx.quit();
     }
     workbench.restore_profile_state(storage.profile.clone(), application_storage);
+    workbench.start_kwin_blur(cx);
     workbench.restore_workspace_state(storage.workspace.clone());
     workbench.workspace_trust = workspace_trust;
     workbench.shared_storage = shared_storage;
