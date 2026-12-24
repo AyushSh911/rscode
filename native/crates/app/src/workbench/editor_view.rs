@@ -1916,11 +1916,11 @@ impl Workbench {
         let minimap_changed = self.minimap.info != minimap;
         self.editors.viewport = viewport;
         self.minimap.info = minimap;
-        // A reveal waits for the focused editor's layout, not one an unfocused editor drawn before it.
-        let reveal = if self.editors.drawn.is_none() { self.editors.reveal_after_layout.take() } else { None };
         let mut rewrapped = self.configure_word_wrap();
-        if let Some(line) = reveal {
-            self.editors.active_mut().expect("laid out only with an editor open").reveal_range(line, line, VerticalReveal::CenterIfOutsideViewport, viewport);
+        if let Some(editor) = self.editors.active_mut()
+            && let Some(line) = editor.reveal_after_layout.take()
+        {
+            editor.reveal_range(line, line, VerticalReveal::CenterIfOutsideViewport, viewport);
         }
         if let Some((metrics, window)) = window {
             for _ in 0..2 {

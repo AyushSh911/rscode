@@ -907,6 +907,8 @@ pub struct OpenEditor {
     pub sticky_outline: Option<(sticky_scroll::StickyElement, Option<String>)>,
     /// The editor's scroll position in pixels, kept with the editor like its view state.
     pub scroll: Scroll,
+    /// A line to center once the editor has a size, when it opened in a group without one.
+    pub reveal_after_layout: Option<Position>,
     /// The widest line drawn so far, in pixels: the content width grows with it and never shrinks.
     max_line_width: f32,
     pub view_zones: Vec<view_zones::ViewZone>,
@@ -984,7 +986,7 @@ impl OpenEditor {
             let model = model.borrow();
             (model.version_id, word_wrap::WordWrap::new(&model.document.lines, model.document.too_large_for_tokenization))
         };
-        let mut editor = OpenEditor { seen_version, model, preview, sticky: false, model_id, last_active: 0, selections: vec![Selection::default()], cursor_changed: false, last_added: 0, leftovers: Vec::new(), past_injections: None, column_select: None, selection_start: None, smart_select: None, cursor_states: Default::default(), highlights: Vec::new(), word_query: None, value_set_replacement: None, selection_anchor: None, folding: FoldingModel::default(), syntax_folding: false, folded_imports: false, folding_stale: false, sticky_model: Default::default(), folding_limit: folding::MAX_FOLDING_REGIONS_FOR_INDENT, folding_limited: None, sticky_outline: None, scroll: Scroll::default(), max_line_width: 0., view_zones: Vec::new(), snippet_session: None, auto_closed: Vec::new(), word_wrap, shaped_lines: RefCell::default(), text_decorations: Vec::new(), injected_text: Vec::new(), cursor_style_override: None, line_numbers_override: None, peek_preview: None };
+        let mut editor = OpenEditor { seen_version, model, preview, sticky: false, model_id, last_active: 0, selections: vec![Selection::default()], cursor_changed: false, last_added: 0, leftovers: Vec::new(), past_injections: None, column_select: None, selection_start: None, smart_select: None, cursor_states: Default::default(), highlights: Vec::new(), word_query: None, value_set_replacement: None, selection_anchor: None, folding: FoldingModel::default(), syntax_folding: false, folded_imports: false, folding_stale: false, sticky_model: Default::default(), folding_limit: folding::MAX_FOLDING_REGIONS_FOR_INDENT, folding_limited: None, sticky_outline: None, scroll: Scroll::default(), reveal_after_layout: None, max_line_width: 0., view_zones: Vec::new(), snippet_session: None, auto_closed: Vec::new(), word_wrap, shaped_lines: RefCell::default(), text_decorations: Vec::new(), injected_text: Vec::new(), cursor_style_override: None, line_numbers_override: None, peek_preview: None };
         editor.refresh_highlights();
         editor.refresh_folding_ranges();
         editor
@@ -1037,7 +1039,6 @@ pub struct GroupState {
     unicode_banner_closed: bool,
     diff_part_width: Rc<Cell<f32>>,
     diff_split_ratio: Rc<Cell<Option<f32>>>,
-    reveal_after_layout: Option<Position>,
 }
 
 impl GroupState {
@@ -1120,8 +1121,6 @@ pub struct EditorGroup {
     pub diff_part_width: Rc<Cell<f32>>,
     /// diffEditorSash.ts `SashLayout.sashRatio` of the group's diff editor: the split the user dragged it to.
     pub diff_split_ratio: Rc<Cell<Option<f32>>>,
-    /// A line to center once the code editor has its first size: a diff opened before any editor showed (`revealFirstDiff`).
-    pub reveal_after_layout: Option<Position>,
     /// unicodeHighlighter.ts `_bannerClosed`: the banner was closed for the model the code editor shows.
     pub unicode_banner_closed: bool,
     /// The diff editors among `editors`, by their entry's model id: each shows two models found with `model`.
@@ -1619,7 +1618,7 @@ impl EditorGroup {
     pub fn add_side_group(&mut self, entry: u32) -> u32 {
         self.next_group_id += 1;
         let id = self.next_group_id;
-        self.other_groups.push(GroupState { id, editors: Vec::new(), recent: Vec::new(), viewport: self.viewport, unicode_banner_closed: false, diff_part_width: Rc::default(), diff_split_ratio: Rc::default(), reveal_after_layout: None });
+        self.other_groups.push(GroupState { id, editors: Vec::new(), recent: Vec::new(), viewport: self.viewport, unicode_banner_closed: false, diff_part_width: Rc::default(), diff_split_ratio: Rc::default() });
         self.side_by_sides.insert(entry, id);
         id
     }
@@ -1672,7 +1671,6 @@ impl EditorGroup {
         std::mem::swap(&mut self.unicode_banner_closed, &mut group.unicode_banner_closed);
         std::mem::swap(&mut self.diff_part_width, &mut group.diff_part_width);
         std::mem::swap(&mut self.diff_split_ratio, &mut group.diff_split_ratio);
-        std::mem::swap(&mut self.reveal_after_layout, &mut group.reveal_after_layout);
         self.other_groups.push(group);
         self.group_mru.retain(|group| *group != id);
         self.group_mru.insert(0, previous);
@@ -1694,7 +1692,7 @@ impl EditorGroup {
     /// A group outside the grid (the panel's or the modal part's), made on first use.
     pub fn ensure_detached_group(&mut self, id: u32) {
         if self.id != id && self.group(id).is_none() {
-            self.other_groups.push(GroupState { id, editors: Vec::new(), recent: Vec::new(), viewport: self.viewport, unicode_banner_closed: false, diff_part_width: Rc::default(), diff_split_ratio: Rc::default(), reveal_after_layout: None });
+            self.other_groups.push(GroupState { id, editors: Vec::new(), recent: Vec::new(), viewport: self.viewport, unicode_banner_closed: false, diff_part_width: Rc::default(), diff_split_ratio: Rc::default() });
         }
     }
 
@@ -1703,7 +1701,7 @@ impl EditorGroup {
     pub fn add_group(&mut self, copy_active: bool) -> u32 {
         self.next_group_id += 1;
         let id = self.next_group_id;
-        let mut group = GroupState { id, editors: Vec::new(), recent: Vec::new(), viewport: self.viewport, unicode_banner_closed: false, diff_part_width: Rc::default(), diff_split_ratio: Rc::default(), reveal_after_layout: None };
+        let mut group = GroupState { id, editors: Vec::new(), recent: Vec::new(), viewport: self.viewport, unicode_banner_closed: false, diff_part_width: Rc::default(), diff_split_ratio: Rc::default() };
         if let Some(mut copy) = copy_active.then(|| self.copy_active()).flatten() {
             let source = self.active_tab().expect("copied from the active tab").model_id;
             self.copy_side_by_side(source, copy.model_id);

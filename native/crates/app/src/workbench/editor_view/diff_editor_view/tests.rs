@@ -124,7 +124,7 @@ fn type_at(workbench: &gpui::Entity<Workbench>, line: usize, text: &str, cx: &mu
 /// their decorations do.
 #[gpui::test]
 fn an_edit_moves_the_changes_until_the_diff_200_ms_after_the_last_one(cx: &mut TestAppContext) {
-    let (dir, workbench, _receiver, cx) = workbench_in("diff-delay", cx);
+    let (dir, workbench, receiver, cx) = workbench_in("diff-delay", cx);
     let (a, b) = (file_uri(&dir.join("a.txt")), file_uri(&dir.join("b.txt")));
     workbench.update_in(cx, |workbench, window, cx| drop(workbench.execute_command("_workbench.diff", vec![a, b], window, cx)));
     cx.run_until_parked();
@@ -138,6 +138,11 @@ fn an_edit_moves_the_changes_until_the_diff_200_ms_after_the_last_one(cx: &mut T
 
     type_at(&workbench, 0, "zero\n", cx);
     assert_eq!(shown(cx), moved(["[2,3)->[3,4)", "[4,4)->[5,6)"], false));
+    // The extension host gets the moved changes with the version they are for.
+    workbench.update(cx, |workbench, cx| workbench.update_quick_diff(cx));
+    let information = receiver.try_iter().filter(|message| message.method == "$acceptEditorDiffInformation").last().unwrap().args[1][0].clone();
+    let version = workbench.read_with(cx, |workbench, _| workbench.editors.active().unwrap().text_model().version_id);
+    assert_eq!((&information["documentVersion"], &information["changes"]), (&json!(version), &json!([[2, 3, 3, 4], [4, 4, 5, 6]])));
     wait(150, cx);
     type_at(&workbench, 0, "0", cx);
     assert_eq!(shown(cx), moved(["[2,3)->[3,4)", "[4,4)->[5,6)"], false));
@@ -237,11 +242,36 @@ fn a_first_diff_shows_in_its_group_after_another_one_became_active(cx: &mut Test
         assert_eq!(input.modified_editor.as_ref().unwrap().selection(), crate::editor::Selection::caret(crate::editor::Position::new(29, 0)));
     });
     assert_eq!(sent_selection(&receiver), Some(json!(30)));
-    // In a group without a size the reveal waits for the layout of that group's editor.
-    workbench.update(cx, |workbench, _| {
-        workbench.with_group(group, |workbench| workbench.editors.reveal_after_layout = Some(crate::editor::Position::new(29, 0)));
-        assert_eq!(workbench.editors.reveal_after_layout, None);
-        assert_eq!(workbench.with_group(group, |workbench| workbench.editors.reveal_after_layout.take()), Some(crate::editor::Position::new(29, 0)));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A first diff that ends before the group has a size: the first change is revealed at the layout of its own tab.
+#[gpui::test]
+fn a_first_change_found_before_the_layout_waits_for_the_layout_of_its_tab(cx: &mut TestAppContext) {
+    let (dir, workbench, _receiver, cx) = workbench_in("diff-no-size", cx);
+    write_a_far_change(&dir);
+    std::fs::copy(dir.join("a.txt"), dir.join("c.txt")).unwrap();
+    let (a, b) = (file_uri(&dir.join("a.txt")), file_uri(&dir.join("b.txt")));
+    workbench.update_in(cx, |workbench, window, cx| drop(workbench.execute_command("_workbench.diff", vec![a, b], window, cx)));
+    run_until_diffing(&workbench, cx);
+    workbench.update_in(cx, |workbench, window, cx| {
+        workbench.editors.viewport = Default::default();
+        let id = workbench.editors.active_tab().unwrap().model_id;
+        let input = &workbench.editors.diffs[&id];
+        let pending = input.pending_diff.as_ref().unwrap();
+        let owner = super::DiffOwner { id, key: pending.key.clone(), original: Some(input.original.clone()), modified: Some(input.modified.clone()) };
+        let text = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap();
+        let computed = crate::diff_editor::ComputedDiff::of(&text("a.txt"), &text("b.txt"), pending.versions, pending.options);
+        workbench.diff_computed(owner, computed, cx);
+
+        let viewport = crate::editor::Viewport { width: 800., height: 100., char_width: 8., ..Default::default() };
+        workbench.open_file(dir.join("c.txt"), true, window, cx);
+        _ = workbench.editor_laid_out(viewport, None);
+        assert_eq!(workbench.editors.active().unwrap().scroll.top, 0., "another tab keeps its place");
+        let tab = workbench.editors.editors.iter().position(|editor| editor.model_id == id).unwrap();
+        workbench.editors.activate(tab);
+        _ = workbench.editor_laid_out(viewport, None);
+        assert!(workbench.editors.active().unwrap().scroll.top > 0.);
     });
     std::fs::remove_dir_all(dir).unwrap();
 }

@@ -266,7 +266,7 @@ impl Workbench {
                 let line = Position::new(first.modified.start.saturating_sub(1).min(editor.document().lines.len() - 1), 0);
                 editor.move_to(line, false);
                 match viewport.height == 0. {
-                    true => self.editors.reveal_after_layout = Some(line),
+                    true => editor.reveal_after_layout = Some(line),
                     false => editor.reveal_range(line, line, VerticalReveal::CenterIfOutsideViewport, viewport),
                 }
             }
