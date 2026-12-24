@@ -122,7 +122,7 @@ fn large_workspace(count: usize) -> Vec<FileEntry> {
 // rawSearchService.ts `sortResults` keeps the top `maxResults` (`arrays.top`): the same picks as a full stable sort.
 #[test]
 fn file_results_over_the_limit_are_the_best_of_a_full_sort() {
-    // 10,000 files, so four threads score them. The second folder repeats paths of the first, in other chunks: only the file
+    // 10,000 files, so up to four threads score them. The second folder repeats paths of the first, in other chunks: only the file
     // index orders such a pair. "b9/f" matches more files than the limit in all, but not in any chunk.
     let mut files = large_workspace(6000);
     files.extend(large_workspace(4000).into_iter().map(|file| FileEntry { path: Path::new("/v").join(&file.relative_path), ..file }));
