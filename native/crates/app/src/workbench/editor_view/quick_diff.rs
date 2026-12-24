@@ -101,7 +101,8 @@ pub(super) struct Entry {
     pub(super) quick_diffs: Vec<QuickDiff>,
     /// The quick diff generation the originals are for; a newer one asks again.
     pub(super) generation: Option<u64>,
-    pub(super) pending: bool,
+    /// The providers are asked for the originals. Dropped with the entry, so a late answer is never another model's.
+    pub(super) request: Option<Task<()>>,
     /// The `quick_diff_versions` the changes are for.
     pub(super) versions: Vec<u32>,
     /// The versions of the next diff with its task: an edit before the task took the text starts its delay again.
@@ -125,7 +126,7 @@ impl Entry {
     /// until the next diff.
     fn asked_again(self, quick_diffs: Vec<QuickDiff>, generation: u64) -> Entry {
         let drawn = match self.quick_diffs == quick_diffs {
-            true => Entry { pending: false, versions: Vec::new(), next: None, diffing: false, ..self },
+            true => Entry { request: None, versions: Vec::new(), next: None, diffing: false, ..self },
             false => Entry { model: self.model, ..Entry::default() },
         };
         Entry { quick_diffs, generation: Some(generation), ..drawn }
@@ -490,13 +491,14 @@ impl Workbench {
         }
         self.move_quick_diff_changes(&key);
         let entry = &self.quick_diffs.entries[&key];
-        if entry.pending {
+        if entry.request.is_some() {
             return;
         }
         let originals_loaded = entry.quick_diffs.iter().all(|quick_diff| self.editors.model(&quick_diff.original.scheme, &quick_diff.original.path).is_some());
         if entry.generation != Some(generation) || !originals_loaded {
-            self.quick_diffs.entries.get_mut(&key).expect("inserted above").pending = true;
-            return self.request_original_resources(key, generation, cx);
+            let request = self.request_original_resources(key.clone(), generation, cx);
+            self.quick_diffs.entries.get_mut(&key).expect("inserted above").request = Some(request);
+            return;
         }
         let Some(versions) = self.quick_diff_versions(&key) else { return };
         let entry = self.quick_diffs.entries.get_mut(&key).expect("inserted above");
@@ -581,7 +583,7 @@ impl Workbench {
 
     /// quickDiffService.ts `getQuickDiffs`: each provider in order, a contributed one only when its selector scores
     /// the file, answers with an original; each original's content loads as a model (textModelResolverService).
-    fn request_original_resources(&mut self, key: (String, PathBuf), generation: u64, cx: &mut Context<Self>) {
+    fn request_original_resources(&mut self, key: (String, PathBuf), generation: u64, cx: &mut Context<Self>) -> Task<()> {
         let uri = crate::editor::uri_value(&key.0, &key.1);
         let language = self.editors.model(&key.0, &key.1).map(|model| model.document().language_id.clone()).unwrap_or_default();
         let mut answers = Vec::new();
@@ -634,7 +636,6 @@ impl Workbench {
                 cx.notify();
             });
         })
-        .detach();
     }
 
     /// The quick diff changes of the model's text as it is now, `None` when no source control gives it an original
@@ -1001,6 +1002,30 @@ mod tests {
         assert_eq!(line_changes, (Ok(json!([])), true));
         let changes = workbench.read_with(cx, |workbench, _| workbench.quick_diff_changes(workbench.editors.active().unwrap()).iter().map(|change| (change.start, change.provider)).collect::<Vec<_>>());
         assert_eq!(changes, [(2, 0)]);
+
+        // The file closes while its provider is asked and opens again: the answer for the closed one comes last.
+        let ask = |cx: &mut gpui::VisualTestContext| {
+            cx.run_until_parked();
+            receiver.try_iter().filter(|message| message.method == "$provideOriginalResource").last().expect("a request").reply.expect("a call")
+        };
+        workbench.update_in(cx, |workbench, window, cx| {
+            workbench.quick_diffs.generation += 1;
+            workbench.update_quick_diff(cx);
+            drop(workbench.execute_command("workbench.action.closeActiveEditor", Vec::new(), window, cx));
+        });
+        let closed = ask(cx);
+        workbench.update_in(cx, |workbench, window, cx| {
+            assert!(workbench.editors.active().is_none());
+            workbench.open_file(file.clone(), true, window, cx);
+            workbench.update_quick_diff(cx);
+        });
+        let opened = ask(cx);
+        opened.send(Ok(original)).unwrap();
+        cx.run_until_parked();
+        let _ = closed.send(Ok(Value::Null));
+        cx.run_until_parked();
+        let originals = workbench.read_with(cx, |workbench, _| workbench.quick_diffs.entries[&("file".into(), file.clone())].quick_diffs.len());
+        assert_eq!(originals, 1);
     }
 
     type HostMessageArgs = (&'static str, Vec<Value>, Option<futures::channel::oneshot::Sender<Result<Value, Value>>>);
