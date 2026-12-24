@@ -290,6 +290,7 @@ mod text_input;
 mod timeline_view;
 mod title_bar_actions;
 use title_bar_actions::TITLE_BAR_LEADING_GROUP;
+mod window_title;
 mod type_navigation;
 pub(crate) mod unattended_restart;
 mod unicode_highlight;
@@ -818,7 +819,7 @@ impl Render for Workbench {
             .bg(self.shell_background(window.is_window_active()))
             .text_color(self.color("foreground"))
             .text_size(px(13.))
-            .capture_key_up(cx.listener(|workbench, event: &gpui::KeyUpEvent, _, cx| workbench.key_up(event, cx)))
+            .capture_key_up(cx.listener(|workbench, event: &gpui::KeyUpEvent, window, cx| workbench.key_up(event, window, cx)))
             .on_key_down(cx.listener(Self::tab_key_down))
             .child(grid)
             // Linux, a frameless window: its edges resize it, under the overlays.
@@ -1586,6 +1587,7 @@ impl Workbench {
         // under the custom title bar) or in full screen (titlebarpart.css `.fullscreen`). Electron's window controls
         // overlay (`native`) and the custom controls (`custom`) both draw minimize, maximize and close; the port draws
         // its own for both.
+        let windows_controls = OS == Os::Windows && !crate::full_screen::is_full_screen(window);
         let linux_controls = draws_frame
             && !crate::full_screen::is_full_screen(window)
             && (self.native_title_bar || !self.window_controls_hidden);
@@ -1815,10 +1817,10 @@ impl Workbench {
                     .when(!compact, |actions| actions.children(self.update_title_bar_entry(update_bar, !auxiliary, cx)))
                     .child(title_bar_toolbar(actions_bar, div().flex().gap(px(4.)).children(actions), cx)),
             )
-            // On Windows and in a frameless Linux window the toolbar ends at the window controls. A child, not
-            // padding: with the 0 flex basis a padding is the area's floor, so the right area would take that much
-            // more than the left and push the center off the middle (titlebarpart.css gives both 20%).
-            .child(div().flex_none().w(px(if OS == Os::Windows || linux_controls { 138. + 12. } else { 12. })));
+            // With the window controls drawn, the toolbar ends at their three 46px buttons. A child, not padding: with the
+            // 0 flex basis a padding is the area's floor, so the right area would take that much more than the left and
+            // push the center off the middle (titlebarpart.css gives both 20%).
+            .child(div().flex_none().w(px(if windows_controls || linux_controls { 138. + 12. } else { 12. })));
         // titlebarPart.ts `updateStyles`: an auxiliary title bar keeps `titleBar.border` under the modern UI.
         let border = self.theme.color("titleBar.border").filter(|_| auxiliary);
         let left = if OS == Os::Windows && !auxiliary && command_center_visible {
@@ -1853,14 +1855,14 @@ impl Workbench {
             .child(right)
             // titlebarPart.ts on Windows: the window controls at the right, and the rest of the bar Windows' caption,
             // which moves, snaps and maximizes the window.
-            .when(OS == Os::Windows, |bar| {
+            .when(windows_controls, |bar| {
                 bar.window_control_area(gpui::WindowControlArea::Drag)
                     .child(div().absolute().right_0().top_0().h_full().child(self.window_controls(foreground, background, window, cx)))
             })
             .when(linux_controls, |bar| bar.child(div().absolute().right_0().top_0().h_full().opacity(opacity).child(self.window_controls(foreground, background, window, cx))))
             // titlebarpart.css `.titlebar-drag-region`: the bar drags the window and a double click runs the system's
             // title bar action; the no-drag parts stop the press before it gets here.
-            .when(!cfg!(target_os = "linux"), |bar| {
+            .when(OS == Os::Macintosh || windows_controls, |bar| {
                 bar.on_mouse_down(MouseButton::Left, |event, window, _| match event.click_count {
                     2 => window.titlebar_double_click(),
                     _ => window.start_window_move(),
@@ -1895,20 +1897,6 @@ impl Workbench {
         Some(editor)
     }
 
-    /// windowTitle.ts `getFullWindowTitle` with the macOS `window.title` default
-    /// `${activeEditorShort}${separator}${rootName}${separator}${folderLocation}${separator}${profileName}`, the last two
-    /// empty here, or `nameLong` when it is empty, with the title decorations.
-    pub(crate) fn window_title(&self) -> String {
-        let root_name = self.workspace().map(Workspace::label).unwrap_or_default();
-        let active_editor = self.title_editor().map(|editor| self.editor_name(editor)).unwrap_or_default();
-        let parts: Vec<_> = [active_editor, root_name].into_iter().filter(|part| !part.is_empty()).collect();
-        let title = match parts.is_empty() {
-            true => crate::product::name_long().to_string(),
-            false => parts.join(" \u{2014} "),
-        };
-        self.title_decorated(title)
-    }
-
     /// windowTitle.ts `getTitleDecorations`: "[Extension Development Host]" before the title in an extension
     /// development window.
     fn title_decorated(&self, title: String) -> String {
@@ -1918,15 +1906,22 @@ impl Workbench {
         }
     }
 
-    /// windowTitle.ts `getCommandCenterLabel` with commandCenterControl.ts `showFileName: showTabs === 'none'`: the
-    /// active editor's short title, dirty marked, else the workspace name, else "Search", after the title decorations.
+    /// windowTitle.ts `getCommandCenterLabel` with commandCenterControl.ts `showFileName: showTabs === 'none'`: a
+    /// configured window title, else the active editor's short title, dirty marked, else the workspace name, else
+    /// "Search", after the title decorations.
     fn command_center_label(&self) -> String {
-        let file_name = self.title_editor().filter(|_| self.editor_show_tabs() == "none").map(|editor| {
-            let dirty = if self.editor_shows_dirty(editor) { "\u{25cf} " } else { "" };
-            format!("{dirty}{}", self.editor_name(editor))
-        });
-        let label = file_name.or_else(|| self.workspace().map(Workspace::label)).filter(|label| !label.is_empty());
-        self.title_decorated(label.unwrap_or_else(|| crate::nls::localize_key(Some("vs/workbench/browser/parts/titlebar/windowTitle#commandCenterLabel.search"), "Search").into_owned()))
+        let label = match self.is_custom_title_format() {
+            true => Some(self.templated_title()),
+            false => {
+                let file_name = self.title_editor().filter(|_| self.editor_show_tabs() == "none").map(|editor| {
+                    let dirty = if self.editor_shows_dirty(editor) { "\u{25cf} " } else { "" };
+                    format!("{dirty}{}", self.editor_name(editor))
+                });
+                file_name.or_else(|| self.workspace().map(Workspace::label))
+            }
+        };
+        let label = label.filter(|label| !label.is_empty()).unwrap_or_else(|| crate::nls::localize_key(Some("vs/workbench/browser/parts/titlebar/windowTitle#commandCenterLabel.search"), "Search").into_owned());
+        self.title_decorated(label).replace("\r\n", "\u{23ce}").replace(['\r', '\n'], "\u{23ce}")
     }
 
     /// commandCenterControl.ts `getTooltip`; its submenu has no keybinding, so "Search {0} \u{2014} {1}".
@@ -1985,16 +1980,19 @@ impl Workbench {
                     .when(self.side_bar_visible() && !left, |bar| bar.rounded_r(px(8.)))
                     .when(!self.side_bar_visible(), |bar| bar.rounded(px(8.))),
             })
-            .child(self.action_bar(
-                "activity",
-                true,
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(if compact { 4. } else { 8. }))
-                    .children(items.into_iter().map(|(_, item)| item)),
-                cx,
-            ))
+            .child(
+                div().w_full().flex().flex_col().gap(px(if compact { 4. } else { 8. })).children(self.activity_bar_compact_menu(window, cx)).child(self.action_bar(
+                    "activity",
+                    true,
+                    div()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap(px(if compact { 4. } else { 8. }))
+                        .children(items.into_iter().map(|(_, item)| item)),
+                    cx,
+                )),
+            )
             .map(|bar| self.with_bar_end_drop("activity", bar, layout::Part::SideBar, cx))
             .on_mouse_down(MouseButton::Right, cx.listener(|workbench, event: &MouseDownEvent, window, cx| workbench.show_activity_bar_context_menu(event.position, window, cx)))
             .child(self.action_bar("global-activity", true, div().child(self.action_bar_item("global-activity", "manage",
