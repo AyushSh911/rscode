@@ -358,6 +358,15 @@ const TITLE_BAR_TOOLBARS: [&str; 3] = [COMMAND_CENTER, update_title_bar::TOOLBAR
 
 pub struct Workbench {
     pub theme: Theme,
+    /// Whether the rendered theme is a color theme the picker previewed and the user has not accepted: a preview
+    /// paints the window but is not the theme the settings name, so it never touches KWin's blur request.
+    theme_preview: bool,
+    /// The accepted theme while a picker preview is shown: the KWin checks (`picked_theme_glass`) evaluate the
+    /// current customizations against this theme's loaded colors instead of reloading it from disk.
+    accepted_theme: Option<Theme>,
+    /// Whether the window was given the `Blurred` background on the last draw (`Theme::glass`): `render` compares it
+    /// with the theme at hand, since a customization or the theme picker can turn the glass on or off after opening.
+    window_glass: bool,
     /// The contributed color themes the theme picker offers.
     pub color_themes: Vec<ColorThemeEntry>,
     /// The extensions the host runs, whose contributions the workbench reads.
@@ -604,6 +613,8 @@ pub struct Workbench {
     pub(crate) context_menu: Option<context_menu::ContextMenu>,
     /// The activity bar's Manage button, the anchor of its menu.
     manage_bounds: Rc<Cell<gpui::Bounds<gpui::Pixels>>>,
+    /// Where the title bar's glass button was drawn: the anchor of the glass menu (`glass.showMenu`).
+    pub(crate) glass_button_bounds: Rc<Cell<gpui::Bounds<gpui::Pixels>>>,
     /// Each view container title's `...`, the anchor of its menu.
     container_more_bounds: Rc<std::cell::RefCell<HashMap<&'static str, gpui::Bounds<gpui::Pixels>>>>,
     /// The container whose `...` opened the menu, with that menu's `context_menus_shown`.
@@ -632,6 +643,9 @@ pub struct Workbench {
     host_model_release: Option<(std::time::Instant, Task<()>)>,
     /// StorageScope.PROFILE of the current profile, shared with the extension host's MainThreadStorage.
     pub(crate) profile_storage: Arc<Mutex<Storage>>,
+    /// Whether `restore_profile_state` has installed the real profile and application storage: before that the
+    /// workbench holds in-memory placeholders and must not reconcile KWin's blur against them.
+    pub(super) kwin_blur_ready: bool,
     view_customizations_cache: view_locations::CustomizationsCache,
     /// `movable_views` as last built, cleared by `register_panel_view` and `set_tree_views`. `RefCell` as
     /// `moved_view_panes`: reads happen from `&self`.
@@ -713,6 +727,13 @@ pub struct Workbench {
 
 impl Render for Workbench {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // The window follows the theme's glass: a customization or the theme picker can turn it on or off after the
+        // window opened, and only render has the window at hand.
+        let glass = self.theme.glass();
+        if glass != self.window_glass {
+            self.window_glass = glass;
+            window.set_background_appearance(self.theme.window_background());
+        }
         // Cursors move and editors switch on many paths; every one of them renders.
         self.root_ping.read(cx);
         // Before anything reads a cursor: an edit through another editor of the model leaves it past the line end (rscode#909).
@@ -876,8 +897,13 @@ impl Render for Workbench {
 impl Workbench {
     pub fn new(theme: Theme, app_root: PathBuf, workspace: Option<Workspace>, languages: Languages, settings: Arc<Mutex<Settings>>, host: HostSync, cx: &mut Context<Self>) -> Self {
         let accessibility = accessibility::AccessibilityState::new(&app_root, cx);
+        // `main.rs` opens the window with this theme's background appearance.
+        let window_glass = theme.glass();
         let mut workbench = Workbench {
             theme,
+            theme_preview: false,
+            accepted_theme: None,
+            window_glass,
             color_themes: Vec::new(),
             extensions: Vec::new(),
             app_root,
@@ -1056,6 +1082,7 @@ impl Workbench {
             menus: crate::menus::workbench_menus(),
             context_menu: None,
             manage_bounds: Rc::default(),
+            glass_button_bounds: Rc::default(),
             container_more_bounds: Rc::default(),
             container_more_menu: None,
             context_menus_shown: 0,
@@ -1072,6 +1099,7 @@ impl Workbench {
             menubar_focus: Default::default(),
             host_model_release: None,
             profile_storage: Arc::new(Mutex::new(Storage::in_memory())),
+            kwin_blur_ready: false,
             view_customizations_cache: Default::default(),
             movable_views_cache: Default::default(),
             application_storage: Arc::new(Mutex::new(Storage::in_memory())),
@@ -1316,7 +1344,9 @@ impl Workbench {
             });
         })
         .detach();
-        cx.on_app_quit(|workbench, _| {
+        let kwin_window = cx.entity().downgrade();
+        let quit_kwin_window = kwin_window.clone();
+        cx.on_app_quit(move |workbench, cx| {
             workbench.store_explorer_view_state();
             workbench.store_scm_repositories_view_state();
             workbench.store_scm_view_state();
@@ -1328,10 +1358,18 @@ impl Workbench {
             workbench.store_editor_resolver_cache();
             workbench.store_active_side_bar_container();
             workbench.save_named_layout_on_shutdown();
-            async {}
+            let restore = workbench.release_kwin_blur_on_quit(&quit_kwin_window, cx);
+            async move {
+                // GPUI polls this within its shutdown timeout: the desktop's own blur is back before the process
+                // leaves, when KWin answers in time.
+                if let Some(restore) = restore {
+                    let _ = restore.await;
+                }
+            }
         })
         .detach();
-        cx.on_release(|workbench, cx| {
+        cx.on_release(move |workbench, cx| {
+            workbench.release_kwin_blur(&kwin_window, cx);
             workbench.extension_locks.dispose(cx);
             workbench.flush_environment_collections();
             workbench.store_explorer_view_state();
@@ -1347,7 +1385,7 @@ impl Workbench {
         workbench.window_controls_hidden = workbench.setting("window.controlsStyle") == "hidden";
         workbench.stores = workbench.configured_stores();
         workbench.register_store_searches(&exthost::stores::Stores::default());
-        workbench.customize_theme();
+        workbench.customize_theme(cx);
         workbench.editors.set_previews_disabled(workbench.setting("workbench.editor.enablePreview") == false);
         workbench
     }
@@ -1357,11 +1395,18 @@ impl Workbench {
     pub fn restore_profile_state(&mut self, profile: Arc<Mutex<Storage>>, application: Arc<Mutex<Storage>>) {
         self.profile_storage = profile;
         self.application_storage = application;
+        self.kwin_blur_ready = true;
         self.load_command_history();
         self.load_quick_input_view_state();
         self.load_notification_filters();
         self.load_hidden_commands();
         self.leave_moved_side_bar_container();
+    }
+
+    /// Reconciles KWin's blur now that the real profile and application storage are installed: the first snapshot
+    /// must not run against the placeholders of `Workbench::new` — a record saved by an earlier run can be restored.
+    pub(crate) fn start_kwin_blur(&mut self, cx: &mut Context<Self>) {
+        self.sync_kwin_blur(cx);
     }
 
     /// The opened folders, which quick pick items show their resource paths relative to.
@@ -1576,7 +1621,7 @@ impl Workbench {
             true => self.color("titleBar.activeForeground"),
             false => self.theme.color("titleBar.inactiveForeground").unwrap_or_else(|| self.color("foreground")),
         };
-        let background = self.theme.opaque_on_workbench(if active { "titleBar.activeBackground" } else { "titleBar.inactiveBackground" }).or_else(|| self.theme.opaque_on_workbench("titleBar.activeBackground"));
+        let background = self.theme.on_workbench(if active { "titleBar.activeBackground" } else { "titleBar.inactiveBackground" }).or_else(|| self.theme.on_workbench("titleBar.activeBackground"));
         let opacity = if active { 1. } else { 0.6 };
         let command_center_visible = !compact && self.setting("window.commandCenter") != Value::Bool(false);
         // Linux (title_bar_style.rs): a window without the desktop's title bar draws the window controls and moves
@@ -1637,7 +1682,8 @@ impl Workbench {
             }));
         let toolbars = self.title_bar_toolbars(window);
         let [command_center_bar, update_bar, actions_bar] = toolbars;
-        for bar in toolbars {
+        // The glass button has no toolbar container: its bar is forgotten here, whether the button shows or not.
+        for bar in toolbars.into_iter().chain([menubar::GLASS_BUTTON_BAR]) {
             self.forget_action_bar_items(bar);
         }
         // commandCenterControl.ts: the center is a nested toolbar, a tab stop of its own after the navigation buttons'.
@@ -1885,7 +1931,7 @@ impl Workbench {
     /// The modern UI shell around the floating parts (floatingPanels.css), opaque as titlebarPart.ts sets it.
     fn shell_background(&self, active: bool) -> Rgba {
         let shell = if active { "modernUI.shellBackground" } else { "modernUI.inactiveShellBackground" };
-        self.theme.opaque_on_workbench(shell).or_else(|| self.theme.opaque_on_workbench("modernUI.shellBackground")).unwrap_or_else(|| self.color("titleBar.activeBackground"))
+        self.theme.on_workbench(shell).or_else(|| self.theme.on_workbench("modernUI.shellBackground")).unwrap_or_else(|| self.color("titleBar.activeBackground"))
     }
 
     /// The notebook input owns the title while its embedded cell editor has focus.

@@ -1748,6 +1748,34 @@ Upstream extensionsWorkbenchService.ts eventuallyCheckForUpdates checks all inst
 
 The command examples follow upstream extHostCommands.ts registerCommand. Zed's extension components provide a Wasmtime isolation reference. The RSCode interface has its own version and permissions.
 
+## Glass window: a theme that asks for the desktop behind it
+
+Decision (Artur, 2026-12-24): RSCode ships a glass mode that upstream does not have. VS Code's workbench is opaque: `titlebarPart.ts updateStyles` runs the title bar's color through `makeOpaque`. Here a color theme or a customization that writes out a translucent `modernUI.shellBackground` makes `app/src/theme.rs::Theme::glass` true. The window then opens `Blurred`, and the shell, title bar, tab strip and tab action backgrounds keep their alpha. A shell color inherited from `titleBar.activeBackground` does not count, and neither does one whose painted alpha rounds to opaque. Every other theme resolves as before. Where the compositor has no blur (GNOME Wayland, X11), the desktop shows through without it.
+
+- The theme: `rscode.liquid-glass` (extensions/builtin/liquid-glass). It is one theme in the picker, not the default, so a new profile looks like VS Code.
+- `window.glass.opacity` (5 to 100): the percentage of the theme's own alpha that the window keeps.
+- `window.glass.blur` (0 to 15, KDE Plasma only): KWin's blur strength. KWin has one strength for the whole desktop, so this changes every blurred window until the override ends. `0` leaves the desktop's value alone. The scope is machine, so a workspace cannot set it.
+- The title bar button (`app/src/workbench/menubar.rs::Workbench::glass_button`, command `glass.showMenu`) shows only under a glass theme and a custom title bar. Its menu steps both settings. The blur rows show only when KWin confirmed a strength.
+- `Workbench::render` sets the window's background appearance, not `customize_theme`: that one runs inside the workbench's own update, and updating the window from there leases the workbench twice.
+
+Only a theme and a shell color from the user's own settings take over KWin's blur. A workspace's value, an extension's default and a picker preview paint glass and request nothing (`glass_from_workspace`, `user_picked_theme`, `user_color_customizations` in `app/src/workbench/themes.rs`).
+
+How the desktop's own strength comes back (`app/src/workbench/themes.rs`, `KwinDesktop` and `kwin_sync`):
+
+- One state per process holds each window's request. The strongest request wins. One background task at a time runs the KWin tools, each killed after `KWIN_TOOL_TIMEOUT`.
+- Before the first write, the desktop's strength goes on file in the application storage under `glass.kwinBlurOriginal`, as `<original>:<target>` (or `<original>:<previous>:<target>` while a new target has not landed). A record that the file did not keep means no override.
+- The original is written back when the setting returns to `0`, the theme is no longer glass, the last glass window closes or the app quits. After a crash the next start does it, unless a glass theme and the setting still ask for blur: then the override goes on and the original stays on record. If KWin holds a strength that the record did not write, the user changed it in Plasma: without a request the record is dropped and nothing is written, with one that strength becomes the original. The record is cleared only while the storage file still holds the record the sync read (`Storage::delete_durable_while`), so a record a successor process saved meanwhile stays.
+- The withdrawal reads KWin again after the storage read and right before writing the original back: KConfig has no compare-and-swap, so the later read is what decides whether the saved value is written or the record is taken as stale.
+- A request that KWin did not confirm is retried `KWIN_BLUR_ATTEMPTS` times. While the blur effect is off and a record is held, the check repeats every `KWIN_BLUR_RECHECK`.
+- `storage/src/lib.rs::Storage::set_durable`, `delete_durable`, `delete_durable_while` and `get_durable` answer for the file, not the cache. A refused durable write replays only while the row still holds what it replaced (`Baseline`). Plain writes replay unconditionally, as before, and so does a durable write on a handle that opened while the database was locked: it never read the row. The KWin record is not written there, since `get_durable` fails first. A durable write is no flush point for a plain change queued after a refusal: only a plain `set`/`delete` or close replays one, as before the durable record existed.
+
+Known limits, accepted with the feature:
+
+- Two processes with different user data folders are not coordinated: the second can record the first one's override as the desktop's own strength, which then stays after both quit.
+- The same can happen with one user data folder when the second launch cannot reach the running instance.
+- If the quit wait ends before KWin answers, the override stays until a version that has this feature starts with nothing asking for blur.
+- KConfig has no compare-and-swap: a strength changed in System Settings after the withdrawal's last `kreadconfig6` and before its `kwriteconfig6` can still be overwritten by the recorded original.
+
 ## VS Code's speed mechanisms and the algorithms behind them (rscode#1659, rscode#1660)
 
 What makes VS Code 1.151.0 fast is mostly that the UI thread does little: it draws the visible part, waits for the typing to rest before it asks for anything, and hands work over a whole document to a worker (editorWebWorker.ts). The port had most of the rules (features ask after a measured delay, `app/src/language_feature_debounce.rs`; no tokens for a too large file; the terminal's flow control, `app/src/terminal/flow_control.rs`; lists draw the rows in view), but still read whole documents on the UI thread in four places. These now run on the background executor, as upstream's worker does:
