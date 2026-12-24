@@ -310,8 +310,8 @@ pub struct Watcher {
     /// The thread `queue_watch` and `queue_unwatch` hand their requests to, started by the first.
     queue: Option<Sender<Queued>>,
     pending: VecDeque<Queued>,
-    /// The watch the queue thread is starting.
-    starting: Arc<Mutex<Option<u64>>>,
+    /// The queued requests the queue thread has not finished.
+    unfinished: Arc<AtomicUsize>,
 }
 
 /// A request for the watcher's queue thread, run in the order it was queued.
@@ -379,7 +379,7 @@ impl Watcher {
         let batch_watches = watches.clone();
         let on_changes: OnChanges = Arc::new(Mutex::new(Some(Box::new(on_changes))));
         let batch_on_changes = on_changes.clone();
-        let watcher = Watcher { fs_events, watches, on_changes, errors, recursive_roots, restart_target, queue: None, pending: VecDeque::new(), starting: Arc::default() };
+        let watcher = Watcher { fs_events, watches, on_changes, errors, recursive_roots, restart_target, queue: None, pending: VecDeque::new(), unfinished: Arc::default() };
         let polled = watcher.polled();
         let _ = watcher.restart_target.set(polled.clone());
         std::thread::Builder::new().name("file-watcher".into()).spawn(move || deliver_batches(&receiver, &batch_watches, &batch_on_changes, &polled))?;
@@ -418,9 +418,9 @@ impl Watcher {
         self.send(Queued::Unwatch(id));
     }
 
-    /// The watch every queued request waits for: its folder is being walked, without end in a mount that does not answer.
-    pub fn starting(&self) -> Option<u64> {
-        *self.starting.lock().unwrap()
+    /// Whether a queued request still runs or waits: without end behind a walk in a mount that does not answer.
+    pub fn is_busy(&self) -> bool {
+        self.unfinished.load(Ordering::SeqCst) > 0
     }
 
     fn send(&mut self, request: Queued) {
@@ -429,12 +429,13 @@ impl Watcher {
 
     fn start_queue(&self) -> std::io::Result<Sender<Queued>> {
         let (queue, requests) = channel();
-        let (registrar, starting) = (self.registrar(), self.starting.clone());
-        std::thread::Builder::new().name("file-watcher-queue".into()).spawn(move || run_queue(&requests, &registrar, &starting))?;
+        let (registrar, unfinished) = (self.registrar(), self.unfinished.clone());
+        std::thread::Builder::new().name("file-watcher-queue".into()).spawn(move || run_queue(&requests, &registrar, &unfinished))?;
         Ok(queue)
     }
 
     fn send_with(&mut self, request: Queued, mut start: impl FnMut(&Self) -> std::io::Result<Sender<Queued>>) {
+        self.unfinished.fetch_add(1, Ordering::SeqCst);
         // Retry once. If the OS still refuses a worker, keep the requests in order for the next
         // call. A synchronous fallback could walk a whole workspace on the main thread.
         let mut next = if self.pending.is_empty() {
@@ -503,23 +504,23 @@ impl Watcher {
 
 /// The queue thread: it ends with the watcher, and a request queued before the watcher went is dropped, so a
 /// replaced workspace watcher does not go on walking its folders.
-fn run_queue(requests: &Receiver<Queued>, registrar: &Registrar, starting: &Mutex<Option<u64>>) {
+fn run_queue(requests: &Receiver<Queued>, registrar: &Registrar, unfinished: &AtomicUsize) {
     while let Ok(request) = requests.recv() {
         let dropped = registrar.on_changes.lock().unwrap().is_none();
         match request {
             Queued::Flush(done) => {
                 let _ = done.send(());
+                continue;
             }
             _ if dropped => {}
             Queued::Watch { id, path, recursive, excludes } => {
-                *starting.lock().unwrap() = Some(id);
                 if let Err(error) = registrar.watch(id, &path, recursive, &excludes) {
                     eprintln!("[File Watcher] {}: {error}", path.display());
                 }
-                *starting.lock().unwrap() = None;
             }
             Queued::Unwatch(id) => registrar.unwatch(id),
         }
+        unfinished.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
