@@ -549,7 +549,9 @@ impl Registrar {
             return Ok(());
         }
         // parseWatcherPatterns: relative to the watched path, ignoring case as macOS does.
-        let excludes: Vec<Glob> = excludes.iter().map(|pattern| glob::parse(pattern, glob::Options { ignore_case: true, ..glob::Options::default() })).collect();
+        // What is below an excluded path too, as parcel's ignore: the watch of a link can report a change there.
+        let below = excludes.iter().map(|pattern| pattern.trim_end_matches('/')).filter(|pattern| !pattern.is_empty() && !pattern.ends_with("/**")).map(|pattern| format!("{pattern}/**"));
+        let excludes: Vec<Glob> = excludes.iter().cloned().chain(below).map(|pattern| glob::parse(&pattern, glob::Options { ignore_case: true, ..glob::Options::default() })).collect();
         let real_root = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         // nodejsWatcherLib.ts `doWatchWithExistingWatcher`: notify restarts its one FSEvents stream, resolving every
         // path again, on each watch, so a language server watching thousands of files kept a core busy (issue 116).
@@ -772,17 +774,21 @@ fn restart_watch(fs_events: &mut Backend, watches: &mut HashMap<u64, Watch>, id:
 /// parcelWatcher.ts `onWatchedPathDeleted`: a watch whose own path is deleted is suspended until the path is back.
 /// `removed_links` gets that of a symbolic link as it was: its target can still be there, for `Registrar::release`.
 fn suspend_deleted_root(watches: &mut HashMap<u64, Watch>, path: &Path, fs_events: &Weak<Mutex<Backend>>, removed_links: &mut Vec<Watch>) -> bool {
-    let is_root = |watch: &Watch| watch.registered && (watch.real_root == path || watch.root == path);
+    // One that another watch covers goes on reporting the target below a removed link.
+    let is_covered_link = |watch: &Watch| watch.recursive && !watch.registered && !watch.suspended && watch.root != watch.real_root && watch.root == path;
+    let is_root = |watch: &Watch| watch.registered && (watch.real_root == path || watch.root == path) || is_covered_link(watch);
     if !watches.values().any(is_root) || !matches!(path.try_exists(), Ok(false)) {
         return false;
     }
     let mut suspended = false;
     for watch in watches.values_mut().filter(|watch| is_root(watch)) {
-        if let Some(fs_events) = fs_events.upgrade() {
+        if watch.registered && let Some(fs_events) = fs_events.upgrade() {
             let _ = fs_events.lock().unwrap().unwatch(&watch.root);
         }
         if watch.root == path && watch.root != watch.real_root {
-            removed_links.push(watch.clone());
+            if watch.registered {
+                removed_links.push(watch.clone());
+            }
             watch.real_root = watch.root.clone();
         }
         watch.registered = false;
@@ -1276,8 +1282,8 @@ fn deliver_batches(receiver: &Receiver<Change>, watches: &Mutex<HashMap<u64, Wat
                 }
                 // Each watch by its own root, as upstream keeps the watch of a symbolic link apart (parcelWatcher.ts
                 // `removeDuplicateRequests`).
-                let link_removed = |link: &Path, target: &Path| change.kind == ChangeType::Deleted && change.path == link && target.exists();
-                let real = links.iter().filter(|(link, target)| !link_removed(link, target)).filter_map(|(link, target)| Some(target.join(change.path.strip_prefix(link).ok()?)));
+                let link_itself = |link: &Path, target: &Path| change.path == link && (change.kind != ChangeType::Deleted || target.exists());
+                let real = links.iter().filter(|(link, target)| !link_itself(link, target)).filter_map(|(link, target)| Some(target.join(change.path.strip_prefix(link).ok()?)));
                 let mut paths: Vec<PathBuf> = Vec::new();
                 for path in std::iter::once(change.path.clone()).chain(real) {
                     for path in watches.values().filter_map(|watch| watch.covers(&path)) {
@@ -1304,7 +1310,11 @@ fn deliver_batches(receiver: &Receiver<Change>, watches: &Mutex<HashMap<u64, Wat
         if !removed_links.is_empty()
             && let Some(registrar) = polled.registrar()
         {
-            registrar.release(removed_links);
+            // On its own thread: the walk of a large target would hold up the changes of every other folder.
+            let released = std::thread::Builder::new().name("file-watcher-release".into()).spawn(move || registrar.release(removed_links));
+            if let Err(error) = released {
+                eprintln!("[File Watcher] {error}");
+            }
         }
         if !deleted_roots.is_empty() {
             polled.coverage_changed(false);
@@ -1587,42 +1597,99 @@ mod tests {
         assert!(reported);
     }
 
-    /// Two workspace folders, one with a `files.watcherInclude` link to the other: the link's watch covers that folder.
+    /// Two workspace folders, one with a `files.watcherInclude` link to the other. The first of the link and its target
+    /// to be watched covers the other.
     #[cfg(unix)]
     #[test]
     fn a_removed_link_leaves_its_target_watched() {
-        let dir = std::fs::canonicalize(std::env::temp_dir()).unwrap().join(format!("files-link-removed-{}", std::process::id()));
+        for link_first in [true, false] {
+            let dir = std::fs::canonicalize(std::env::temp_dir()).unwrap().join(format!("files-link-removed-{link_first}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let (folder, target) = (dir.join("a"), dir.join("b"));
+            let link = folder.join("link");
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::create_dir_all(target.join("sub")).unwrap();
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            let (sender, batches) = channel();
+            let mut watcher = Watcher::new(move |batch| drop(sender.send(batch))).unwrap();
+            let roots = if link_first { [&folder, &link, &target] } else { [&folder, &target, &link] };
+            for (id, root) in (0..).zip(roots) {
+                watcher.watch(id, root, true, &["never".to_owned()]).unwrap();
+            }
+            // FSEvents still reports the folders made above.
+            while batches.recv_timeout(Duration::from_millis(300)).is_ok() {}
+            std::fs::remove_file(&link).unwrap();
+            let removed = changes_until(&batches, &link, || {});
+            let written = target.join("sub/a.txt");
+            // Again until it is seen: the watch of the target starts on another thread.
+            let after = changes_until(&batches, &written, || std::fs::write(&written, "").unwrap());
+            std::fs::remove_dir_all(&dir).unwrap();
+            assert!(removed.contains(&Change { path: link.clone(), kind: ChangeType::Deleted }), "{removed:?}");
+            assert!(!removed.iter().any(|change| change.path == target), "the target is still there: {removed:?}");
+            assert!(after.iter().any(|change| change.path == written), "the target has no watch: {after:?}");
+            assert!(!after.iter().any(|change| change.path != link && change.path.starts_with(&link)), "the link is gone: {after:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_replaced_link_is_no_change_of_its_target() {
+        let dir = std::fs::canonicalize(std::env::temp_dir()).unwrap().join(format!("files-link-replaced-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let (folder, target) = (dir.join("a"), dir.join("b"));
+        let (folder, target, other) = (dir.join("a"), dir.join("b"), dir.join("c"));
         let link = folder.join("link");
-        std::fs::create_dir_all(&folder).unwrap();
-        std::fs::create_dir_all(target.join("sub")).unwrap();
+        for folder in [&folder, &target, &other] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
         std::os::unix::fs::symlink(&target, &link).unwrap();
+        std::os::unix::fs::symlink(&other, folder.join("new")).unwrap();
         let (sender, batches) = channel();
         let mut watcher = Watcher::new(move |batch| drop(sender.send(batch))).unwrap();
         for (id, root) in [(0, &folder), (1, &link), (2, &target)] {
             watcher.watch(id, root, true, &["never".to_owned()]).unwrap();
         }
-        let until = |wanted: &Path| {
-            let (mut seen, deadline) = (Vec::new(), Instant::now() + Duration::from_secs(5));
-            while let Ok(batch) = batches.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-                seen.extend(batch);
-                if seen.iter().any(|change| change.path == wanted) {
-                    break;
-                }
-            }
-            seen
-        };
-        std::fs::remove_file(&link).unwrap();
-        let removed = until(&link);
-        let written = target.join("sub/a.txt");
-        std::fs::write(&written, "").unwrap();
-        let after = until(&written);
+        // FSEvents still reports the folders made above.
+        while batches.recv_timeout(Duration::from_millis(300)).is_ok() {}
+        std::fs::rename(folder.join("new"), &link).unwrap();
+        let replaced = changes_until(&batches, &link, || {});
         std::fs::remove_dir_all(&dir).unwrap();
-        assert!(removed.contains(&Change { path: link, kind: ChangeType::Deleted }), "{removed:?}");
-        assert!(!removed.iter().any(|change| change.path == target), "the target is still there: {removed:?}");
-        assert!(after.iter().any(|change| change.path == written), "the target has no watch: {after:?}");
-        assert!(!after.iter().any(|change| change.path.starts_with(folder.join("link"))), "the link is gone: {after:?}");
+        assert!(replaced.contains(&Change { path: link, kind: ChangeType::Added }), "{replaced:?}");
+        assert!(!replaced.iter().any(|change| change.path == target), "{replaced:?}");
+    }
+
+    /// The include `lib` of a workspace that excludes `node_modules`, where it points.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_into_an_excluded_folder_reports_only_its_own_path() {
+        for (n, exclude) in ["node_modules", "node_modules/", "**/node_modules"].into_iter().enumerate() {
+            let dir = std::fs::canonicalize(std::env::temp_dir()).unwrap().join(format!("files-link-excluded-{n}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let (target, link) = (dir.join("node_modules/dep"), dir.join("lib"));
+            std::fs::create_dir_all(&target).unwrap();
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            let (sender, batches) = channel();
+            let mut watcher = Watcher::new(move |batch| drop(sender.send(batch))).unwrap();
+            for (id, root) in [(0, &dir), (1, &link)] {
+                watcher.watch(id, root, true, &[exclude.to_owned()]).unwrap();
+            }
+            std::fs::write(target.join("a.txt"), "").unwrap();
+            let written = changes_until(&batches, &link.join("a.txt"), || {});
+            std::fs::remove_dir_all(&dir).unwrap();
+            assert!(written.iter().any(|change| change.path == link.join("a.txt")), "{exclude}: {written:?}");
+            assert!(!written.iter().any(|change| change.path.starts_with(&target)), "{exclude}: {written:?}");
+        }
+    }
+
+    /// Every change up to the batch with `wanted`, for 5 s at most; `act` runs before each wait.
+    #[cfg(unix)]
+    fn changes_until(batches: &Receiver<Vec<Change>>, wanted: &Path, act: impl Fn()) -> Vec<Change> {
+        let mut seen: Vec<Change> = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && !seen.iter().any(|change| change.path == wanted) {
+            act();
+            seen.extend(batches.recv_timeout(Duration::from_millis(200)).into_iter().flatten());
+        }
+        seen
     }
 
     /// parcelWatcher.ts `startWatching`: a covered recursive watch that cannot be watched once the one covering it
