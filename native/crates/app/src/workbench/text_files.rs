@@ -950,11 +950,14 @@ impl Workbench {
     pub fn start_file_watcher(&mut self, cx: &mut Context<Self>) {
         let folders = self.folder.as_ref().map(|tree| tree.workspace.folders.as_slice()).unwrap_or_default();
         let requests = crate::extension_host_start::workspace_watches(folders, &self.settings.lock().unwrap());
-        // The end of a watch waits for its walk, and the other folders wait for both: they get a new watcher.
-        let starting = self.text_files.watcher.as_ref().and_then(Watcher::starting);
-        let leaves_while_starting = self.text_files.watched_folders.iter().any(|(request, id)| Some(*id) == starting && !requests.contains(request));
-        if self.text_files.watcher.is_none() || leaves_while_starting {
-            self.text_files.watcher = self.new_file_watcher(cx);
+        // A folder that leaves waits for the queue, and the others behind it: without end in a mount that does not
+        // answer. They get a new watcher.
+        let leaves = self.text_files.watched_folders.keys().any(|request| !requests.contains(request));
+        let is_held_back = leaves && self.text_files.watcher.as_ref().is_some_and(Watcher::is_busy);
+        if (self.text_files.watcher.is_none() || is_held_back)
+            && let Some(watcher) = self.new_file_watcher(cx)
+        {
+            self.text_files.watcher = Some(watcher);
             self.text_files.watched_folders.clear();
             self.text_files.watched_files.clear();
         }
