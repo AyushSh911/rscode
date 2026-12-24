@@ -123,6 +123,11 @@ impl Watch {
         }
         Some(if relative.as_os_str().is_empty() { self.root.clone() } else { self.root.join(relative) })
     }
+
+    /// Whether the watch reaches `path`: it does not go below a folder its excludes keep out.
+    fn reaches(&self, path: &Path) -> bool {
+        self.relative(path).is_some_and(|relative| relative.ancestors().all(|folder| !is_excluded_folder(&self.excludes, &folder.to_string_lossy())))
+    }
 }
 
 /// Whether `excludes` keep a folder out: the pattern matches its path or what is inside it (`**/build/**` matches
@@ -756,8 +761,8 @@ fn start(fs_events: &mut Backend, watches: &HashMap<u64, Watch>, root: &Path, re
             }
             // baseWatcher.ts `doMonitorWithExistingWatcher`: the covering recursive watch reports its creation, no poll.
             // A missing path has no realpath, so its requested path is matched too (`/var` is `/private/var` on macOS).
-            let below_recursive = |watch: &Watch| watch.registered && watch.recursive && root.starts_with(&watch.root);
-            if not_found && (covered_by_recursive(watches, real_root) || watches.values().any(below_recursive)) {
+            // A recursive one is suspended and polled: it can come back as a symbolic link, which that watch does not enter.
+            if not_found && !recursive && (covered_by_recursive(watches, real_root) || covered_by_recursive(watches, root)) {
                 return Started::Covered;
             }
             return Started::Suspended { missing: true };
@@ -899,10 +904,8 @@ fn unwatch_folders(watches: &Mutex<HashMap<u64, Watch>>, fs_events: &Mutex<Backe
             let watches = watches.lock().unwrap();
             // By the real path: another walk has not entered this one's root through a symbolic link.
             let real = |path: &Path| path.strip_prefix(&removed.root).map_or_else(|_| path.into(), |below| removed.real_root.join(below));
-            // With the folders above it: a walk does not go below one it excludes.
             let walked = |watch: &Watch, path: &Path| {
-                let mut folders = path.ancestors().take_while(|folder| folder.starts_with(&watch.root));
-                one_folder_at_a_time(watch.recursive, &watch.excludes) && path.starts_with(&watch.root) && folders.all(|folder| watch.covers_folder(&real(folder)).as_deref() == Some(folder))
+                one_folder_at_a_time(watch.recursive, &watch.excludes) && watch.covers_folder(&real(path)).as_deref() == Some(path) && watch.reaches(&real(path))
             };
             batch.retain(|path| !watches.values().any(|watch| watch.registered && (watch.root == *path || walked(watch, path))));
             // Locked before `watches` is released, so that a watch started meanwhile adds its folders after this batch.
@@ -992,7 +995,7 @@ fn notify_backend(handler: impl notify::EventHandler) -> notify::Result<Backend>
 }
 
 fn covered_by_recursive(watches: &HashMap<u64, Watch>, real_path: &Path) -> bool {
-    watches.values().any(|watch| watch.registered && watch.recursive && real_path.starts_with(&watch.real_root))
+    watches.values().any(|watch| watch.registered && watch.recursive && watch.reaches(real_path))
 }
 
 /// watcher.ts `AbstractWatcherClient.MAX_RESTARTS`.
@@ -1171,6 +1174,8 @@ fn deliver_batches(receiver: &Receiver<Change>, watches: &Mutex<HashMap<u64, Wat
         let mut created_folders = Vec::new();
         {
             let mut watches = watches.lock().unwrap();
+            // notify names a change below the link it was given; the watches of the target know it by its real path.
+            let links: Vec<(PathBuf, PathBuf)> = watches.values().filter(|watch| watch.registered && watch.root != watch.real_root).map(|watch| (watch.root.clone(), watch.real_root.clone())).collect();
             for mut change in batch {
                 if suspend_deleted_root(&mut watches, &change.path, &polled.fs_events) {
                     deleted_roots.push(change.path.clone());
@@ -1186,9 +1191,18 @@ fn deliver_batches(receiver: &Receiver<Change>, watches: &Mutex<HashMap<u64, Wat
                 {
                     created_folders.push(change.path.clone());
                 }
-                if let Some(path) = watches.values().find_map(|watch| watch.covers(&change.path)) {
-                    covered.push(Change { path, kind: change.kind });
+                // Each watch by its own root, as upstream keeps the watch of a symbolic link apart (parcelWatcher.ts
+                // `removeDuplicateRequests`).
+                let real = links.iter().filter_map(|(link, target)| Some(target.join(change.path.strip_prefix(link).ok()?)));
+                let mut paths: Vec<PathBuf> = Vec::new();
+                for path in std::iter::once(change.path.clone()).chain(real) {
+                    for path in watches.values().filter_map(|watch| watch.covers(&path)) {
+                        if !paths.contains(&path) {
+                            paths.push(path);
+                        }
+                    }
                 }
+                covered.extend(paths.into_iter().map(|path| Change { path, kind: change.kind }));
             }
         }
         if !created_folders.is_empty()
@@ -1411,6 +1425,48 @@ mod tests {
         let reported = batches.try_iter().flatten().filter(|change| *change == added).count();
         assert_eq!(reported, 1);
         drop(watcher);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// `files.watcherInclude` with links (rscode#1644): into another watched folder, whose watch hears the change too, two
+    /// into one folder the excludes keep out, as pnpm makes them, and one that is not there yet.
+    #[cfg(unix)]
+    #[test]
+    fn a_watched_link_and_the_watch_of_its_target_both_report() {
+        use std::os::unix::fs::symlink;
+
+        let dir = std::fs::canonicalize(std::env::temp_dir()).unwrap().join(format!("files-watched-links-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (packages, modules, store) = (dir.join("packages/lib"), dir.join("node_modules"), dir.join("node_modules/.pnpm/dep"));
+        for folder in [&packages, &store] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        symlink(&packages, modules.join("lib")).unwrap();
+        symlink(&store, modules.join("dep")).unwrap();
+        symlink(&store, modules.join("same")).unwrap();
+        let excludes = vec!["**/node_modules/**".to_owned()];
+        let (dep, same, lib, later) = (modules.join("dep"), modules.join("same"), modules.join("lib"), dir.join("later"));
+        // The one watched first is the one notify watches.
+        for (name, roots) in [("folder-first", [&dir, &lib, &dep, &same, &later]), ("link-first", [&lib, &dir, &dep, &same, &later])] {
+            let (sender, batches) = channel();
+            let mut watcher = Watcher::new(move |batch| sender.send(batch).unwrap()).unwrap();
+            for (id, root) in (0..).zip(roots) {
+                watcher.watch(id, root, true, &excludes).unwrap();
+            }
+            assert!(watcher.watches.lock().unwrap()[&4].suspended, "a missing link waits until it is there");
+            std::fs::write(packages.join(name), "").unwrap();
+            std::fs::write(store.join(name), "").unwrap();
+            let mut missing: HashSet<PathBuf> = [packages.join(name), lib.join(name), dep.join(name), same.join(name)].into();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !missing.is_empty()
+                && let Ok(batch) = batches.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            {
+                for change in batch {
+                    missing.remove(&change.path);
+                }
+            }
+            assert!(missing.is_empty(), "{name}: not reported: {missing:?}");
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
