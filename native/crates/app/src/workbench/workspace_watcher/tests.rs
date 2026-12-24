@@ -267,6 +267,45 @@ fn a_folder_that_cannot_be_watched_ends_neither_the_window_nor_the_session(cx: &
     assert!(seen, "the session gets the changes of the folder after the refused one");
 }
 
+/// A mount that does not answer never ends its walk, and the queue waits for it (rscode#1079): here a listener holds the
+/// queue while it starts the folder's watch.
+#[gpui::test]
+fn a_folder_that_leaves_while_its_watch_starts_does_not_hold_the_others(cx: &mut TestAppContext) {
+    let root = std::env::temp_dir().join(format!("code-gpui-stuck-folder-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    for folder in ["a", "stuck", "c"] {
+        std::fs::create_dir_all(root.join(folder)).unwrap();
+    }
+    let file = root.join("w.code-workspace");
+    std::fs::write(&file, r#"{ "folders": [{ "path": "a" }] }"#).unwrap();
+    let (workbench, cx) = open_workspace(config::workspace::Workspace::open(file), root.join("user"), cx);
+    cx.executor().allow_parking();
+    let (held, holding) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let released = Mutex::new(Some(released));
+    let _subscription = workbench.read_with(cx, |workbench, _| {
+        workbench.text_files.watcher.as_ref().unwrap().roots();
+        workbench.file_changes.subscribe(move |_| {
+            let first = released.lock().unwrap().take();
+            if let Some(released) = first {
+                held.send(()).unwrap();
+                let _ = released.recv_timeout(Duration::from_secs(20));
+            }
+        })
+    });
+    workbench.update_in(cx, |workbench, window, cx| {
+        let folders = ["stuck", "c"].map(|folder| file_folder_to_add(root.join(folder), None));
+        workbench.update_workspace_folders(1, 0, folders.into(), false, window, cx).unwrap();
+        holding.recv_timeout(Duration::from_secs(10)).unwrap();
+        workbench.update_workspace_folders(1, 1, Vec::new(), false, window, cx).unwrap();
+        let mut watched = workbench.text_files.watcher.as_ref().unwrap().roots();
+        watched.sort();
+        assert_eq!(watched, [root.join("a"), root.join("c")]);
+    });
+    assert!(release.send(()).is_ok(), "the folder that left held the others back");
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
 /// workspaceWatcher.ts `onDidChangeWorkspaceFolders` and parcelWatcher.ts `doWatch`: a folder that is added or removed
 /// leaves the watches of the others alone (rscode#1641).
 #[gpui::test]
