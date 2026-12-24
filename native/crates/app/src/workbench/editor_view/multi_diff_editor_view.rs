@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 
 use super::diff_editor_view::{char_ranges_with, diagonal_fill};
 use super::diff_gutter::{GutterItem, HunkAction, hunk_context};
+use super::font_info::EditorFontStyled as _;
 use super::unchanged_regions_view::{BAR_BOX, bar_cursor};
 use crate::diff_editor::unchanged_regions::{RevealPreference, UnchangedDrag};
 use super::{EditorMetrics, Workbench};
@@ -1412,6 +1413,7 @@ impl Workbench {
             None => self.editors.active_tab().expect("drawn for the active tab").document().uri(),
         };
         let content_menu = self.multi_diff_floating_menu(&toolbar_context, resource, window, cx);
+        let font = self.global_editor_font(window);
         div()
             .id("multi-diff-editor")
             .flex_1()
@@ -1420,7 +1422,8 @@ impl Workbench {
             .relative()
             .overflow_hidden()
             .bg(self.color("multiDiffEditor.background"))
-            .font_family(self.global_editor_font(window).family)
+            .font_family(font.family)
+            .font_fallbacks(font.fallbacks)
             .child(measure)
             .children(editors)
             .children(rows)

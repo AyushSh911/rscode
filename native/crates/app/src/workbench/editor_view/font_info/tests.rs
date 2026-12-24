@@ -5,7 +5,7 @@ use super::*;
 #[test]
 fn the_line_height_follows_the_font_size_like_upstream() {
     let golden = if cfg!(target_os = "macos") { 1.5 } else { 1.35 };
-    assert_eq!(bare_font_info(EDITOR_FONT, gpui::FontWeight::NORMAL, 12., 0., 1.), EditorFont { family: EDITOR_FONT, weight: gpui::FontWeight::NORMAL, size: 12., line_height: (12. * golden as f32).round() });
+    assert_eq!(bare_font_info(EDITOR_FONT, gpui::FontWeight::NORMAL, 12., 0., 1.), EditorFont { family: EDITOR_FONT, fallbacks: None, weight: gpui::FontWeight::NORMAL, size: 12., line_height: (12. * golden as f32).round() });
     assert_eq!(bare_font_info(EDITOR_FONT, gpui::FontWeight::NORMAL, 13.5, 1.6, 1.).line_height, 22.);
     assert_eq!(bare_font_info(EDITOR_FONT, gpui::FontWeight::NORMAL, 12., 30., 1.).line_height, 30.);
     assert_eq!(bare_font_info(EDITOR_FONT, gpui::FontWeight::NORMAL, 6., 1., 1.).line_height, 8.);
@@ -107,10 +107,59 @@ fn the_code_editor_draws_with_the_configured_font(cx: &mut gpui::TestAppContext)
         let metrics = workbench.editor_metrics(workbench.editors.active().unwrap(), window);
         assert_eq!((metrics.font_size, metrics.line_height, metrics.font_weight), (13.5, 24., gpui::FontWeight(300.)));
         assert!(MONOSPACE_FAMILIES.contains(&metrics.font_family) || metrics.font_family == EDITOR_FONT, "{}", metrics.font_family);
-        assert_eq!(workbench.global_editor_font(window), EditorFont { family: metrics.font_family, weight: gpui::FontWeight::BOLD, size: 13.5, line_height: golden });
+        assert_eq!(workbench.global_editor_font(window), EditorFont { family: metrics.font_family, fallbacks: metrics.font_fallbacks, weight: gpui::FontWeight::BOLD, size: 13.5, line_height: golden });
         assert_eq!(workbench.global_editor_font_info().line_height, golden);
     });
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// rscode#1422: `editor.fontFamily`'s installed families after the first reach the editor's font as GPUI fallbacks, and
+/// the element styles carry them.
+#[gpui::test]
+fn the_editor_font_keeps_the_fallback_families_of_the_setting(cx: &mut gpui::TestAppContext) {
+    let app_root = std::path::Path::new(env!("VSCODE_SRC")).to_path_buf();
+    let themes = exthost::scan::scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap();
+    let theme = crate::theme::load_theme(&[themes], "Dark Modern").unwrap();
+    let dir = std::env::temp_dir().join(format!("code-gpui-editor-fallbacks-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("User")).unwrap();
+    std::fs::write(dir.join("User/settings.json"), "{}").unwrap();
+    std::fs::write(dir.join("a.txt"), "a\n").unwrap();
+    let settings = config::service::Settings::load(config::registry::Registry::with_extensions(&[]), dir.join("User"), None);
+    let settings = std::sync::Arc::new(std::sync::Mutex::new(settings));
+    let host = crate::host_sync::HostSync::new(std::sync::mpsc::channel().0);
+    let (workbench, cx) = cx.add_window_view(|window, cx| {
+        let mut workbench = Workbench::new(theme, app_root, None, crate::languages::Languages::new(&[]), settings, host, cx);
+        workbench.open_file(dir.join("a.txt"), true, window, cx);
+        workbench
+    });
+    cx.run_until_parked();
+    workbench.update_in(cx, |workbench, window, _| {
+        // The test text system has no fonts, so the list is resolved here as if both families were installed.
+        let list = "'First Test Font', 'Second Test Font'";
+        let first = intern("First Test Font");
+        RESOLVED.lock().unwrap().insert(list.to_owned(), first);
+        RESOLVED_WITH_FALLBACKS.lock().unwrap().insert(list.to_owned(), (first, Some(FontFallbacks::from_fonts(vec!["Second Test Font".to_owned()]))));
+        workbench.update_setting("editor.fontFamily", serde_json::json!(list));
+        let font = workbench.global_editor_font(window);
+        assert_eq!(font.family, first);
+        assert_eq!(font.fallbacks.expect("the second family of the list is a fallback").fallback_list(), ["Second Test Font"]);
+        let editor_font = workbench.editor_font(workbench.editors.active().unwrap(), window);
+        assert_eq!(editor_font.fallbacks, font.fallbacks);
+        assert_eq!(workbench.editor_metrics(workbench.editors.active().unwrap(), window).font_fallbacks, font.fallbacks);
+    });
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// The element's text style takes the fallbacks (`Styled` has no setter of its own).
+#[test]
+fn the_fallbacks_style_an_element() {
+    let fallbacks: &'static FontFallbacks = intern_fallbacks(FontFallbacks::from_fonts(vec!["Symbols Nerd Font Mono".to_owned()]));
+    assert!(std::ptr::eq(fallbacks, intern_fallbacks(FontFallbacks::from_fonts(vec!["Symbols Nerd Font Mono".to_owned()]))), "an equal list is interned once");
+    let mut styled = gpui::div().font_fallbacks(Some(fallbacks));
+    assert_eq!(styled.text_style().font_fallbacks.as_ref(), Some(fallbacks));
+    let mut plain = gpui::div().font_fallbacks(None);
+    assert_eq!(plain.text_style().font_fallbacks, None);
 }
 
 /// fontInfo.ts `fontFeatureSettings` is CSS `font-feature-settings`: each quoted 4-character tag with `on`, `off`, an

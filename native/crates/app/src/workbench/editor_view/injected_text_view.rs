@@ -16,6 +16,7 @@ use crate::editor::{OpenEditor, expand_tabs, graphemes, is_rtl_char, line_overfl
 pub(super) fn editor_font_key(metrics: &EditorMetrics, features: &FontFeatures) -> u64 {
     let mut hasher = DefaultHasher::new();
     metrics.font_family.hash(&mut hasher);
+    metrics.font_fallbacks.map(|fallbacks| fallbacks.fallback_list()).hash(&mut hasher);
     features.hash(&mut hasher);
     metrics.font_weight.0.to_bits().hash(&mut hasher);
     metrics.font_size.to_bits().hash(&mut hasher);
@@ -204,7 +205,7 @@ pub(super) fn measure_line_text_x(
         return Rc::from(vec![0.; char_count + 1]);
     }
     // Shaped with the features the text area paints with (`editor.fontLigatures`), or the carets and hit-testing drift.
-    let base_font = Font { weight: metrics.font_weight, features: features.clone(), ..font(metrics.font_family) };
+    let base_font = Font { weight: metrics.font_weight, features: features.clone(), fallbacks: metrics.font_fallbacks.cloned(), ..font(metrics.font_family) };
     let font_size = px(metrics.font_size);
     let mut text_x = vec![0.0f32; char_count + 1];
 
@@ -372,7 +373,7 @@ mod tests {
     fn the_shaped_line_key_follows_the_font_features() {
         use super::super::LineNumbers;
         use crate::workbench::editor_view::font_info::{FONT_LIGATURES_OFF, FONT_LIGATURES_ON, font_feature_settings};
-        let metrics = EditorMetrics { font_family: super::super::EDITOR_FONT, font_weight: gpui::FontWeight::NORMAL, font_size: 14., line_height: 19., char_width: 8.4, line_numbers: LineNumbers::On, line_numbers_width: 0., decorations_width: 0., glyph_margin: true };
+        let metrics = EditorMetrics { font_family: super::super::EDITOR_FONT, font_fallbacks: None, font_weight: gpui::FontWeight::NORMAL, font_size: 14., line_height: 19., char_width: 8.4, line_numbers: LineNumbers::On, line_numbers_width: 0., decorations_width: 0., glyph_margin: true };
         let key = |settings: &str| editor_font_key(&metrics, &font_feature_settings(settings));
         assert_eq!(key(FONT_LIGATURES_OFF), key(FONT_LIGATURES_OFF));
         assert_eq!(key("'ss01' 2, 'calt' off"), key("'ss01' 2, 'calt' off"));

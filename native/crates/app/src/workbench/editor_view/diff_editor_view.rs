@@ -10,6 +10,7 @@ use gpui::{Context, Div, PathBuilder, Rgba, ScrollEvent, StyledText, Window, can
 use serde_json::{Value, json};
 
 use super::diff_sash::{DiffSplit, SashEdge};
+use super::font_info::EditorFontStyled as _;
 use super::unchanged_regions_view::{PLACEHOLDER_HEIGHT, zero_based};
 use super::{EditorMetrics, LineNumbers, Workbench};
 use crate::workbench::comment_thread_floating::FloatingHost;
@@ -725,6 +726,7 @@ impl Workbench {
             .relative()
             .overflow_hidden()
             .font_family(metrics.font_family)
+            .font_fallbacks(metrics.font_fallbacks)
             .font_weight(metrics.font_weight)
             .font_features(self.editor_option(original, &crate::workbench::editor_options::FONT_LIGATURES))
             .text_size(px(metrics.font_size))
@@ -826,7 +828,7 @@ impl Workbench {
             let text = &original.document().lines[line_number - 1];
             let highlights = original.document().tokens.highlights(&self.theme, &self.languages, &original.document().lines, line_number - 1, tab_size, colorization);
             content = content.child(div().absolute().top_0().left_0().whitespace_nowrap().child(StyledText::new(expand_tabs(text, tab_size)).with_highlights(highlights)));
-            let metrics = EditorMetrics { font_family: super::EDITOR_FONT, font_weight: gpui::FontWeight::NORMAL, font_size: 0., line_height, char_width, line_numbers: LineNumbers::Off, line_numbers_width: 0., decorations_width: 0., glyph_margin: true };
+            let metrics = EditorMetrics { font_family: super::EDITOR_FONT, font_fallbacks: None, font_weight: gpui::FontWeight::NORMAL, font_size: 0., line_height, char_width, line_numbers: LineNumbers::Off, line_numbers_width: 0., decorations_width: 0., glyph_margin: true };
             let sign_left = content_left - diff_decorations_width(char_width);
             block = block.child(
                 div()

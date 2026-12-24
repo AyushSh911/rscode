@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
 
-use gpui::{FontFallbacks, FontFeatureTag, FontFeatures, FontWeight, Window, font};
+use gpui::{FontFallbacks, FontFeatureTag, FontFeatures, FontWeight, Styled, Window, font};
 
 use super::EDITOR_FONT;
 use crate::editor::OpenEditor;
@@ -21,22 +21,43 @@ const MINIMUM_LINE_HEIGHT: f32 = 8.;
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(in crate::workbench) struct EditorFont {
     pub(in crate::workbench) family: &'static str,
+    /// The rest of `editor.fontFamily`'s installed families, tried glyph by glyph after `family`. Only the fonts
+    /// `editor_font` and `global_editor_font` resolve carry them; `bare_font_info` leaves `None`.
+    pub(in crate::workbench) fallbacks: EditorFallbacks,
     pub(in crate::workbench) weight: FontWeight,
     pub(in crate::workbench) size: f32,
     pub(in crate::workbench) line_height: f32,
 }
 
+/// The installed families of `editor.fontFamily` after the first, interned like the family names so that
+/// `EditorFont` and `EditorMetrics` stay `Copy`.
+pub(in crate::workbench) type EditorFallbacks = Option<&'static FontFallbacks>;
+
+/// Styles `fontFallbacks` on an element: `Styled` has `font_family` but no setter for the fallbacks.
+pub(in crate::workbench) trait EditorFontStyled: Styled + Sized {
+    fn font_fallbacks(mut self, fallbacks: EditorFallbacks) -> Self {
+        self.text_style().font_fallbacks = fallbacks.cloned();
+        self
+    }
+}
+
+impl<T: Styled> EditorFontStyled for T {}
+
 impl Workbench {
     /// fontInfoFromSettings.ts `createBareFontInfoFromValidatedSettings` of `editor`'s options, with the editor zoom.
     pub(in crate::workbench) fn editor_font(&self, editor: &OpenEditor, window: &Window) -> EditorFont {
-        let family = resolve_family(&self.editor_option(editor, &FONT_FAMILY), window);
-        bare_font_info(family, self.editor_option(editor, &FONT_WEIGHT), self.editor_option(editor, &FONT_SIZE), self.editor_option(editor, &LINE_HEIGHT), self.editor_zoom.multiplier())
+        let list = self.editor_option(editor, &FONT_FAMILY);
+        let family = resolve_family(&list, window);
+        let fallbacks = resolve_editor_fallbacks(&list, window);
+        EditorFont { fallbacks, ..bare_font_info(family, self.editor_option(editor, &FONT_WEIGHT), self.editor_option(editor, &FONT_SIZE), self.editor_option(editor, &LINE_HEIGHT), self.editor_zoom.multiplier()) }
     }
 
     /// `editor_font` outside a code editor: no language override.
     pub(in crate::workbench) fn global_editor_font(&self, window: &Window) -> EditorFont {
-        let family = resolve_family(&self.global_editor_option(&FONT_FAMILY), window);
-        bare_font_info(family, self.global_editor_option(&FONT_WEIGHT), self.global_editor_option(&FONT_SIZE), self.global_editor_option(&LINE_HEIGHT), self.editor_zoom.multiplier())
+        let list = self.global_editor_option(&FONT_FAMILY);
+        let family = resolve_family(&list, window);
+        let fallbacks = resolve_editor_fallbacks(&list, window);
+        EditorFont { fallbacks, ..bare_font_info(family, self.global_editor_option(&FONT_WEIGHT), self.global_editor_option(&FONT_SIZE), self.global_editor_option(&LINE_HEIGHT), self.editor_zoom.multiplier()) }
     }
 
     /// `editor_font_info`'s size without its family lookup (a lock and the option's `String`): the em of the
@@ -102,7 +123,7 @@ pub(in crate::workbench) fn bare_font_info(family: &'static str, weight: FontWei
         height => height,
     };
     let line_height = line_height.round().max(MINIMUM_LINE_HEIGHT);
-    EditorFont { family, weight, size: font_size * zoom, line_height: (line_height * zoom).trunc() }
+    EditorFont { family, fallbacks: None, weight, size: font_size * zoom, line_height: (line_height * zoom).trunc() }
 }
 
 /// A generic `monospace`, first installed wins: the Linux and Windows text systems match only installed family
@@ -140,9 +161,12 @@ pub(crate) fn warm_linux_monospace(cx: &mut gpui::App) {
             if LINUX_FONTS.set(fonts).is_ok() {
                 let mut editors = RESOLVED.lock().unwrap();
                 let mut terminals = RESOLVED_WITH_FALLBACKS.lock().unwrap();
-                if !editors.is_empty() || !terminals.is_empty() {
+                let mut fallbacks = RESOLVED_FALLBACKS.lock().unwrap();
+                if !editors.is_empty() || !terminals.is_empty() || !fallbacks.is_empty() {
                     editors.clear();
                     terminals.clear();
+                    fallbacks.clear();
+                    drop(fallbacks);
                     drop(terminals);
                     drop(editors);
                     cx.refresh_windows();
@@ -205,6 +229,7 @@ fn installed_families<'a>(list: &'a str, monospace: &'a [&'a str], installed: im
 }
 
 static RESOLVED: LazyLock<Mutex<HashMap<String, &'static str>>> = LazyLock::new(Default::default);
+static RESOLVED_FALLBACKS: LazyLock<Mutex<HashMap<String, EditorFallbacks>>> = LazyLock::new(Default::default);
 type TerminalFamily = (&'static str, Option<FontFallbacks>);
 static RESOLVED_WITH_FALLBACKS: LazyLock<Mutex<HashMap<String, TerminalFamily>>> = LazyLock::new(Default::default);
 
@@ -261,6 +286,17 @@ pub(in crate::workbench) fn resolve_family(list: &str, window: &Window) -> &'sta
     family
 }
 
+/// `resolve_family`'s list as the editor draws it: the fallbacks the terminal passes to GPUI, leaked once per distinct
+/// `editor.fontFamily` value like `intern` does the family names (rscode#1422).
+pub(in crate::workbench) fn resolve_editor_fallbacks(list: &str, window: &Window) -> EditorFallbacks {
+    if let Some(fallbacks) = RESOLVED_FALLBACKS.lock().unwrap().get(list) {
+        return *fallbacks;
+    }
+    let fallbacks = resolve_family_with_fallbacks(list, window).1.map(intern_fallbacks);
+    RESOLVED_FALLBACKS.lock().unwrap().insert(list.to_owned(), fallbacks);
+    fallbacks
+}
+
 pub(in crate::workbench) fn resolve_family_with_fallbacks(list: &str, window: &Window) -> TerminalFamily {
     if let Some(resolved) = RESOLVED_WITH_FALLBACKS.lock().unwrap().get(list) {
         return resolved.clone();
@@ -288,6 +324,18 @@ fn resolve_families(list: &str, monospace: &[&str], installed: impl Fn(&str) -> 
         installed_families(list, monospace, fallback).for_each(add);
     }
     (primary, (!fallbacks.is_empty()).then(|| FontFallbacks::from_fonts(fallbacks)))
+}
+
+/// `intern` for a fallback list: an equal list is leaked once, however many `editor.fontFamily` values or cache clears produce it.
+fn intern_fallbacks(fallbacks: FontFallbacks) -> &'static FontFallbacks {
+    static LISTS: LazyLock<Mutex<Vec<&'static FontFallbacks>>> = LazyLock::new(Default::default);
+    let mut lists = LISTS.lock().unwrap();
+    if let Some(interned) = lists.iter().find(|interned| interned.fallback_list() == fallbacks.fallback_list()) {
+        return interned;
+    }
+    let interned: &'static FontFallbacks = Box::leak(Box::new(fallbacks));
+    lists.push(interned);
+    interned
 }
 
 fn intern(family: &str) -> &'static str {
