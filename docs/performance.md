@@ -61,7 +61,28 @@ On the macOS benchmark machine, install the five packaged apps in `/Applications
 FOLDER="$(cd upstream && pwd)" port/tools/perf/bench > run.tsv
 ```
 
-The runner opens the same folder in each editor, warms up each profile once, then runs 20 measured rounds, each with the five editors in a random order. Record the app versions with the samples. In the release table, use a dash for the extension host footprint in Zed, Winc and Wu. The sampler identifies only the VS Code and RSCode extension hosts.
+The runner opens the same folder in each editor, warms up each profile once, then runs 20 measured rounds, each with the five editors in a random order. Record the app versions with the samples. In the release table, use a dash for the extension host footprint in Zed, Winc and Wu. The sampler identifies only the VS Code and RSCode extension hosts. `extension_s` is launch to the first answer the test extension `port/fixtures/extensions/bench-first-call` gets from the main thread, in a second launch of each round, so the extension does not count in the other metrics. Its row has no samples for Zed, Winc and Wu.
+
+### Run it on Linux
+
+A change to file watching or to startup on Linux runs `port/tools/perf/bench` on a large folder, before and after, with VS Code in the same run. The command makes the folder with `port/tools/perf/large-tree` and gets both apps inside the container, because each `port/tools/build/linux-build` starts a new one. `--read-only` keeps the downloaded apps from writing to the checkout and the build volumes, which later builds and packages use. To measure a build of a branch, name the binary of its unpacked `port/tools/linux/package-linux` archive in `APPS` instead of the release's.
+
+```sh
+port/tools/build/linux-build --read-only '
+set -euo pipefail
+apt-get update -qq && apt-get install -y -qq --no-install-recommends libnss3 >&2
+curl -fsSL https://update.code.visualstudio.com/1.151.0/linux-arm64/stable | tar xz -C /tmp
+curl -fsSL https://github.com/rokartur/rscode/releases/download/v1.151.0.5/RSCode-1.151.0.5-linux-arm64.tar.gz | tar xz -C /tmp
+port/tools/perf/large-tree /tmp/tree 84201 800000
+export FOLDER=/tmp/tree SETTINGS="{\"chat.disableAIFeatures\":true}"
+export APPS="rscode=/tmp/RSCode-linux-arm64/rscode;vscode=/tmp/VSCode-linux-arm64/code --no-sandbox --disable-dev-shm-usage --disable-extension GitHub.copilot-chat"
+port/tools/perf/bench' > run.tsv
+```
+
+- VS Code needs `libnss3`, which the image does not have, and the two Chromium flags, because the container runs as root with 64 MiB of `/dev/shm`.
+- `watches` is the inotify watches the app holds at the end of a run and `max_user_watches` the kernel's limit. Every process of one user shares the limit, those of other containers too. With fewer watches than folders an app hit the limit or was still adding them: raise `IDLE_FROM` or wait for a quieter machine before you compare.
+- Without counts, `port/tools/perf/large-tree` makes the tree of rscode#848: 225,157 folders and 2.2 million files. It needs a limit above twice its folders (`fs.inotify.max_user_watches`), which a container cannot raise.
+- The budgets above are macOS's and Linux has none. `bun port/tools/perf/bench-check.ts run.tsv rscode vscode` compares the two apps of a Linux run by their paired rounds.
 
 ## Rules for hot paths
 
@@ -101,6 +122,7 @@ The tree-sitter work is off the main thread; TextMate's is on it, in slices. Tre
 Measure a release build. The debug profile builds the port's crates without optimization (`native/Cargo.toml`), so a debug build is much slower and points at the wrong places. The release profile links with fat LTO in one codegen unit: after an edit to `app`, a release build takes about 11 minutes on the Studio and the release test binary of the gates 16 to 21 (`port/notes.md`, "Build speed").
 
 - The whole app: `port/tools/perf/bench`. Its header has the method. `port/results/project/benchmark.md` has the full command and how to read the numbers.
+- The whole app on Linux, for a change to file watching or startup: [Run it on Linux](#run-it-on-linux).
 - Frame times without a window: the ignored tests of [Budgets](#frame-times-measured-inside-tests), with `cargo gc test --release -p app -- --ignored <name> --nocapture`. They draw a real workbench without a GPU.
 - A benchmark of one GPUI path with Criterion: the skill in `.agents/skills/gpui-bench` has the rules. The main one: no `test-support` feature in a benchmark, or it measures test code.
 - Where the time goes: `sample <pid>` or Instruments (Time Profiler, `xctrace record --template 'Time Profiler'`) on the release app. For "who caused this draw", add `#[track_caller]` logging to `notify` for the run.
