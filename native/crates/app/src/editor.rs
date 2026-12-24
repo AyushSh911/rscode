@@ -72,7 +72,7 @@ pub use comment::LineCommentKind;
 pub use lines_operations::CaseTransform;
 pub use cursor::{Position, Selection, column_from_visible};
 use folding::{FoldingMarkers, FoldingModel};
-pub use edit::{ContentChange, ContentChanged, CursorEdit, EditReason, History, Pasted, Replace, char_column, end_of, selections_after, text_between, utf16_column};
+pub use edit::{ContentChange, ContentChanged, CursorEdit, EditReason, History, Pasted, Replace, char_column, end_of, selections_after, text_between, utf16_column, valid_position};
 pub use multicursor::{ANNOUNCES_CURSOR_CHANGE, ColumnSelectData, Reveal};
 pub use snippet::{SnippetText, expand as expand_snippet};
 pub use view::{LINE_HEIGHT, Scrollbar, VERTICAL_SCROLLBAR_WIDTH, VerticalReveal, Viewport};
@@ -566,16 +566,21 @@ pub fn word_definition_source<'a>(languages: &'a Languages, language: &str) -> (
     languages.rules(language).and_then(|rules| rules.word_pattern_source.as_ref()).map_or((in_place_replace::DEFAULT_WORD_REGEXP_SOURCE, ""), |(pattern, flags)| (pattern, flags))
 }
 
-/// `_wordenize` (textModelSync.impl.ts): the char ranges of the matches of `pattern` in `line`, up to the first
-/// empty one.
+/// `pattern_word_bytes` in chars.
 pub fn pattern_words(pattern: &onig::Regex, line: &str) -> Vec<Range<usize>> {
+    pattern_word_bytes(pattern, line).into_iter().map(|word| line[..word.start].chars().count()..line[..word.end].chars().count()).collect()
+}
+
+/// `_wordenize` (textModelSync.impl.ts): the byte ranges of the matches of `pattern` in `line`, up to the first
+/// empty one.
+pub fn pattern_word_bytes(pattern: &onig::Regex, line: &str) -> Vec<Range<usize>> {
     // Not `find_iter`: it skips the empty match right after a word, where `exec` returns it.
     let mut words = Vec::new();
     let mut region = onig::Region::new();
     let mut from = 0;
     while pattern.search_with_options(line, from, line.len(), onig::SearchOptions::SEARCH_OPTION_NONE, Some(&mut region)).is_some() {
         let Some((start, end)) = region.pos(0).filter(|(start, end)| start < end) else { break };
-        words.push(line[..start].chars().count()..line[..end].chars().count());
+        words.push(start..end);
         from = end;
     }
     words
@@ -958,7 +963,8 @@ impl TextModel {
 
     /// The replaces made since `version`, as (start, end, new end), or `None` when the log no longer reaches back.
     pub(crate) fn edits_since(&self, version: u32) -> Option<impl Iterator<Item = (Position, Position, Position)> + '_> {
-        let logged = version == self.version_id || self.edits.first().is_some_and(|(first, ..)| *first <= version);
+        // A full log can have lost the first edits of its oldest version: one action makes all its edits in one version.
+        let logged = version == self.version_id || self.edits.first().is_some_and(|(first, ..)| *first < version || *first == version && self.edits.len() < edit::MAX_LOGGED_EDITS);
         logged.then(|| self.edits.iter().filter(move |(edit_version, ..)| *edit_version >= version).map(|&(_, start, end, new_end, _)| (start, end, new_end)))
     }
 }
