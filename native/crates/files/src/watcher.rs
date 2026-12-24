@@ -303,6 +303,8 @@ pub struct Watcher {
     /// The thread `queue_watch` and `queue_unwatch` hand their requests to, started by the first.
     queue: Option<Sender<Queued>>,
     pending: VecDeque<Queued>,
+    /// The watch the queue thread is starting.
+    starting: Arc<Mutex<Option<u64>>>,
 }
 
 /// A request for the watcher's queue thread, run in the order it was queued.
@@ -363,7 +365,7 @@ impl Watcher {
         let batch_watches = watches.clone();
         let on_changes: OnChanges = Arc::new(Mutex::new(Some(Box::new(on_changes))));
         let batch_on_changes = on_changes.clone();
-        let watcher = Watcher { fs_events, watches, on_changes, errors, recursive_roots, restart_target, queue: None, pending: VecDeque::new() };
+        let watcher = Watcher { fs_events, watches, on_changes, errors, recursive_roots, restart_target, queue: None, pending: VecDeque::new(), starting: Arc::default() };
         let polled = watcher.polled();
         let _ = watcher.restart_target.set(polled.clone());
         std::thread::Builder::new().name("file-watcher".into()).spawn(move || deliver_batches(&receiver, &batch_watches, &batch_on_changes, &polled))?;
@@ -402,14 +404,19 @@ impl Watcher {
         self.send(Queued::Unwatch(id));
     }
 
+    /// The watch every queued request waits for: its folder is being walked, without end in a mount that does not answer.
+    pub fn starting(&self) -> Option<u64> {
+        *self.starting.lock().unwrap()
+    }
+
     fn send(&mut self, request: Queued) {
         self.send_with(request, Self::start_queue);
     }
 
     fn start_queue(&self) -> std::io::Result<Sender<Queued>> {
         let (queue, requests) = channel();
-        let registrar = self.registrar();
-        std::thread::Builder::new().name("file-watcher-queue".into()).spawn(move || run_queue(&requests, &registrar))?;
+        let (registrar, starting) = (self.registrar(), self.starting.clone());
+        std::thread::Builder::new().name("file-watcher-queue".into()).spawn(move || run_queue(&requests, &registrar, &starting))?;
         Ok(queue)
     }
 
@@ -482,7 +489,7 @@ impl Watcher {
 
 /// The queue thread: it ends with the watcher, and a request queued before the watcher went is dropped, so a
 /// replaced workspace watcher does not go on walking its folders.
-fn run_queue(requests: &Receiver<Queued>, registrar: &Registrar) {
+fn run_queue(requests: &Receiver<Queued>, registrar: &Registrar, starting: &Mutex<Option<u64>>) {
     while let Ok(request) = requests.recv() {
         let dropped = registrar.on_changes.lock().unwrap().is_none();
         match request {
@@ -491,9 +498,11 @@ fn run_queue(requests: &Receiver<Queued>, registrar: &Registrar) {
             }
             _ if dropped => {}
             Queued::Watch { id, path, recursive, excludes } => {
+                *starting.lock().unwrap() = Some(id);
                 if let Err(error) = registrar.watch(id, &path, recursive, &excludes) {
                     eprintln!("[File Watcher] {}: {error}", path.display());
                 }
+                *starting.lock().unwrap() = None;
             }
             Queued::Unwatch(id) => registrar.unwatch(id),
         }
