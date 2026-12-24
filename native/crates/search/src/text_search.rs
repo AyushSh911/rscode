@@ -183,9 +183,11 @@ fn search_with_ripgrep(
         return Ok(Complete { files: Some(vec![Vec::new()]), ..Complete::default() });
     }
     let args = rg_args(pattern, options, query.max_file_size, query.surrounding_context, exclude_exceptions);
-    let args = files.and_then(|files| narrowed_args(&args, options, files)).unwrap_or(args);
+    let narrowed_args = files.and_then(|files| narrowed_args(&args, options, files));
     let preview = query.preview_options.unwrap_or(DEFAULT_PREVIEW_OPTIONS);
     let mut parser = RipgrepParser::new(query.max_results.unwrap_or(DEFAULT_MAX_SEARCH_RESULTS), preview);
+    parser.by_name = narrowed_args.is_some();
+    let args = narrowed_args.unwrap_or(args);
     let mut stopped = false;
     let mut reported_results: HashMap<String, usize> = HashMap::new();
     let finished = ripgrep::run(rg, &args, &options.folder, cancellation, options.follow_symlinks, &mut |line| {
@@ -656,11 +658,15 @@ struct RipgrepParser {
     has_unnameable: bool,
     /// The `summary` arrived, ripgrep's last message.
     ended: bool,
+    /// ripgrep is named each file, so it reads one past a NUL byte. The file's results wait for its `end`, which tells,
+    /// and go: it got the byte after the last search, and the search that follows the change finds what a full one does.
+    by_name: bool,
+    held: Vec<TextSearchResult>,
 }
 
 impl RipgrepParser {
     fn new(max_results: usize, preview: PreviewOptions) -> Self {
-        RipgrepParser { max_results, preview, num_results: 0, hit_limit: false, files: Vec::new(), has_unnameable: false, ended: false }
+        RipgrepParser { max_results, preview, num_results: 0, hit_limit: false, files: Vec::new(), has_unnameable: false, ended: false, by_name: false, held: Vec::new() }
     }
 
     fn handle_line(&mut self, line: &str) -> Vec<TextSearchResult> {
@@ -677,20 +683,27 @@ impl RipgrepParser {
         let path = path.replace('\\', "/");
         let relative_path = path.strip_prefix("./").unwrap_or(&path).to_string();
         match message["type"].as_str() {
-            Some("match") => vec![self.create_text_search_match(data, relative_path)],
+            Some("match") => {
+                let result = self.create_text_search_match(data, relative_path);
+                self.hold(vec![result])
+            }
             Some("context") => {
                 let text = bytes_or_text(&data["lines"]);
                 let text = text.strip_suffix("\r\n").or_else(|| text.strip_suffix('\n')).unwrap_or(&text);
                 let start_line = data["line_number"].as_u64().unwrap_or_default() as usize;
-                text.split('\n')
+                let results = text
+                    .split('\n')
                     .enumerate()
                     .map(|(offset, line)| TextSearchResult::Context { relative_path: relative_path.clone(), text: line.to_string(), line_number: start_line + offset })
-                    .collect()
+                    .collect();
+                self.hold(results)
             }
             Some("end") => {
-                self.has_unnameable |= !data["binary_offset"].is_null() || !data["path"]["text"].is_string();
+                let has_nul = !data["binary_offset"].is_null();
+                self.has_unnameable |= has_nul || !data["path"]["text"].is_string();
                 self.files.push(relative_path);
-                Vec::new()
+                let held = std::mem::take(&mut self.held);
+                if has_nul { Vec::new() } else { held }
             }
             Some("summary") => {
                 self.ended = true;
@@ -698,6 +711,15 @@ impl RipgrepParser {
             }
             _ => Vec::new(),
         }
+    }
+
+    fn hold(&mut self, results: Vec<TextSearchResult>) -> Vec<TextSearchResult> {
+        if !self.by_name {
+            return results;
+        }
+        self.held.extend(results);
+        // No `end` comes after the last result.
+        if self.hit_limit { std::mem::take(&mut self.held) } else { Vec::new() }
     }
 
     fn create_text_search_match(&mut self, data: &Value, relative_path: String) -> TextSearchResult {
@@ -1164,6 +1186,11 @@ mod tests {
         assert_eq!(run(&query(&folder, "alpha"), None).1.files, None);
         let found = assert_same_as_full(&query(&folder, "alpha"), &query(&folder, "alpha beta"));
         assert_eq!(found[&folder.join("nul.txt")].len(), 1);
+
+        let files = [vec!["nul.txt".to_string(), "plain.txt".to_string()]];
+        let (found, complete) = run(&query(&folder, "alpha beta"), Some(&files));
+        assert_eq!(found.into_keys().collect::<Vec<_>>(), [folder.join("plain.txt")], "the byte came after the search that listed the file");
+        assert_eq!(complete.files, None);
         std::fs::remove_dir_all(folder).unwrap();
     }
 
