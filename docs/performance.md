@@ -65,10 +65,10 @@ The runner opens the same folder in each editor, warms up each profile once, the
 
 ### Run it on Linux
 
-A change to file watching or to startup on Linux runs `port/tools/perf/bench` on a large folder, before and after, with VS Code in the same run. The command makes the folder with `port/tools/perf/large-tree` and gets both apps inside the container, because each `port/tools/build/linux-build` starts a new one. To measure a build of a branch, name the binary of its unpacked `port/tools/linux/package-linux` archive in `APPS` instead of the release's.
+A change to file watching or to startup on Linux runs `port/tools/perf/bench` on a large folder, before and after, with VS Code in the same run. The command makes the folder with `port/tools/perf/large-tree` and gets both apps inside the container, because each `port/tools/build/linux-build` starts a new one. `--read-only` keeps the downloaded apps from writing to the checkout and the build volumes, which later builds and packages use. To measure a build of a branch, name the binary of its unpacked `port/tools/linux/package-linux` archive in `APPS` instead of the release's.
 
 ```sh
-port/tools/build/linux-build '
+port/tools/build/linux-build --read-only '
 set -euo pipefail
 apt-get update -qq && apt-get install -y -qq --no-install-recommends libnss3 >&2
 curl -fsSL https://update.code.visualstudio.com/1.151.0/linux-arm64/stable | tar xz -C /tmp
