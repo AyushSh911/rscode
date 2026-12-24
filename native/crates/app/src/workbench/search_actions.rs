@@ -905,7 +905,9 @@ impl Workbench {
             // A file written just before the search started is heard of only now, and can match outside the list.
             cx.background_executor().timer(FILE_CHANGE_DELAY).await;
             let _ = workbench.update_in(cx, |workbench, window, cx| {
-                if !cancellation.is_cancelled() && workbench.search.last.as_ref().is_some_and(|last| last.watches != workbench.search_watches(&last.query)) {
+                // Find in Files can have filled in a query that nobody submitted.
+                let submitted = SearchConfiguration { show_includes_excludes: config.show_includes_excludes, ..workbench.search.configuration() } == config;
+                if submitted && !cancellation.is_cancelled() && workbench.search.last.as_ref().is_some_and(|last| last.watches != workbench.search_watches(&last.query)) {
                     workbench.run_search(true, false, window, cx);
                 }
             });
@@ -1066,9 +1068,12 @@ impl Workbench {
         self.search.message = Some(parts);
     }
 
-    /// `cancelSearch`: a running search stops; its results stay.
+    /// `cancelSearch`: a running search stops, or the check that can start an ended one again; its results stay.
     fn cancel_search(&mut self, focus: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(cancellation) = self.search.cancellation.as_ref() else { return };
+        let Some(cancellation) = self.search.cancellation.as_ref() else {
+            self.search.run = None;
+            return;
+        };
         cancellation.cancel();
         if focus {
             self.focus_search_widget(true, false, window, cx);

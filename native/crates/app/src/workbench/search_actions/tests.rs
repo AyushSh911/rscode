@@ -302,6 +302,17 @@ fn a_file_change_drops_the_files_of_the_last_search(cx: &mut TestAppContext) {
     cx.executor().advance_clock(FILE_CHANGE_DELAY);
     cx.run_until_parked();
     assert_eq!(result_files(&workbench, &dir, cx), canceled, "a canceled search does not start again");
+
+    for (command, args) in [("search.action.cancel", Vec::new()), ("workbench.action.findInFiles", vec![json!({ "query": "beta" })])] {
+        wait_for_quiet(&workbench, &dir, cx);
+        search_with_a_short_list(&workbench, cx);
+        type_alpha(&workbench, cx);
+        run(&workbench, command, args, cx);
+        change_file(&workbench, &dir, cx);
+        cx.executor().advance_clock(FILE_CHANGE_DELAY);
+        cx.run_until_parked();
+        assert_eq!(result_files(&workbench, &dir, cx), narrowed, "{command} after the search ended");
+    }
     std::fs::remove_dir_all(dir).unwrap();
 }
 
