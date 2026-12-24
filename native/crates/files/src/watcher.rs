@@ -818,19 +818,22 @@ fn watch_folders(watches: &Mutex<HashMap<u64, Watch>>, fs_events: &Mutex<Backend
             }
         }
         watched = found.split_off(found.len().saturating_sub(FOLDER_BATCH));
-        let mut fs_events = {
+        let (entered, mut fs_events) = {
             let watches = watches.lock().unwrap();
             if !watches.get(&id).is_some_and(|watch| watch.registered) {
                 return;
             }
-            // Another watch's own root keeps its watch.
-            watched.retain(|path| !watches.values().any(|watch| watch.registered && watch.root == *path));
+            // Another watch's own root keeps its watch. Below it a recursive one has its own folders, a flat one none.
+            let root_of_another = |path: &Path, recursive: bool| watches.values().any(|watch| watch.registered && watch.recursive == recursive && watch.root == path);
+            watched.retain(|path| !root_of_another(path, true));
+            let entered: Vec<PathBuf> = watched.extract_if(.., |path| root_of_another(path, false)).collect();
             // Locked before `watches` is released, so that `unwatch_folders` of this watch finds this batch.
-            fs_events.lock().unwrap()
+            (entered, fs_events.lock().unwrap())
         };
         if !watch_flat(&mut fs_events, &mut watched, errors) {
             return;
         }
+        watched.extend(entered);
     }
 }
 
@@ -2362,6 +2365,22 @@ mod tests {
         assert_eq!(watched(&watcher), [dir.clone(), dir.join("a")]);
         std::fs::remove_dir_all(&dir).unwrap();
         std::fs::remove_dir_all(&linked).unwrap();
+    }
+
+    /// The folders below another request's flat root are this watch's own.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_recursive_watch_enters_a_folder_another_request_watches_flat() {
+        let dir = std::env::temp_dir().join(format!("files-walk-flat-root-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("a/b/c")).unwrap();
+        let mut watcher = Watcher::new(|_| {}).unwrap();
+        watcher.watch(1, &dir.join("a"), false, &[]).unwrap();
+        watcher.watch(2, &dir, true, &["never".into()]).unwrap();
+        let mut watched: Vec<PathBuf> = watcher.fs_events.lock().unwrap().watched_paths().unwrap().into_iter().map(|watched| watched.path).collect();
+        watched.sort();
+        assert_eq!(watched, [dir.clone(), dir.join("a"), dir.join("a/b"), dir.join("a/b/c")]);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// The extension host's session asks `covers_flat` for each flat `$watch` (git's `.git`), also while the window's
