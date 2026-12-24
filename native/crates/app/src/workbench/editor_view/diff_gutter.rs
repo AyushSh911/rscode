@@ -37,7 +37,7 @@ pub(super) struct GutterItem {
 }
 
 /// `ActionRunnerWithContext`: a toolbar's context, which holds the whole original, is made when an action runs. `None`
-/// after an edit the toolbar was not drawn again for: its ranges are of the text before.
+/// after an edit until its diff is there: the ranges until then only follow the edit.
 pub(super) type HunkContext = Rc<dyn Fn(&Workbench) -> Option<Value>>;
 
 impl Workbench {
@@ -121,17 +121,17 @@ impl Workbench {
             let bottom = top_of(change.modified.end - 1).max(top_of(start)) - modified.scroll.top;
             (change.original.start, GutterItem { top, height: bottom - top, show_always })
         };
-        let (original_side, modified_side, shown) = (input.original.clone(), input.modified.clone(), computed.shown);
+        let (original_side, modified_side, versions) = (input.original.clone(), input.modified.clone(), computed.versions);
         if let Some(selected) = selected_mapping(&computed.diff.changes, &modified.selections) {
             let actions = self.diff_hunk_actions(input, MenuId::DiffEditorSelectionToolbar);
             let items = vec![item(&selected, true)];
-            let context: HunkContext = Rc::new(move |workbench| selection_context(workbench, &original_side, &modified_side, &selected, shown));
+            let context: HunkContext = Rc::new(move |workbench| selection_context(workbench, &original_side, &modified_side, &selected, versions));
             return self.gutter("diff-gutter".into(), &actions, items, |_| context.clone(), 0., viewport.height, cx).h_full();
         }
         let items = computed.diff.changes.iter().map(|change| item(change, change.modified.contains(cursor))).collect();
         let context = |index: usize| -> HunkContext {
             let (original, modified, change) = (original_side.clone(), modified_side.clone(), computed.diff.changes[index].clone());
-            Rc::new(move |workbench| hunk_context(workbench, Some(&original), &modified, &change, shown))
+            Rc::new(move |workbench| hunk_context(workbench, Some(&original), &modified, &change, versions))
         };
         let actions = self.diff_hunk_actions(input, MenuId::DiffEditorHunkToolbar);
         self.gutter("diff-gutter".into(), &actions, items, context, 0., viewport.height, cx).h_full()
@@ -374,8 +374,8 @@ fn intersecting(a: diff::Range, b: diff::Range) -> bool {
 
 /// The selection toolbar's `DiffEditorSelectionHunkToolbarContext`: its mapping carries the inner changes, and
 /// `computeStagedValue` applies only those to the original.
-fn selection_context(workbench: &Workbench, original: &Side, modified: &Side, mapping: &diff::LineRangeMapping, shown: (u32, u32)) -> Option<Value> {
-    let mut context = hunk_context(workbench, Some(original), modified, mapping, shown)?;
+fn selection_context(workbench: &Workbench, original: &Side, modified: &Side, mapping: &diff::LineRangeMapping, versions: (u32, u32)) -> Option<Value> {
+    let mut context = hunk_context(workbench, Some(original), modified, mapping, versions)?;
     let inner = mapping.inner_changes.as_deref().expect("a selected mapping has its inner changes");
     context["mapping"]["innerChanges"] = inner.iter().map(|change| json!({ "originalRange": range_value(change.original), "modifiedRange": range_value(change.modified) })).collect();
     let (original_model, modified_model) = (workbench.editors.model(&original.scheme, &original.path)?, workbench.editors.model(&modified.scheme, &modified.path)?);
@@ -390,24 +390,20 @@ fn selection_context(workbench: &Workbench, original: &Side, modified: &Side, ma
 }
 
 /// `DiffEditorSelectionHunkToolbarContext`: the change, the original with the change applied (`computeStagedValue`)
-/// and both resources; an added file's original is an empty model without a resource. `shown`: the models' versions
-/// the change's ranges are for. A change that followed a deletion of all its text can end past the last line.
-pub(super) fn hunk_context(workbench: &Workbench, original: Option<&Side>, modified: &Side, change: &diff::LineRangeMapping, shown: (u32, u32)) -> Option<Value> {
+/// and both resources; an added file's original is an empty model without a resource. `versions`: the models'
+/// versions the change was computed for.
+pub(super) fn hunk_context(workbench: &Workbench, original: Option<&Side>, modified: &Side, change: &diff::LineRangeMapping, versions: (u32, u32)) -> Option<Value> {
     let range = |range: diff::LineRange| json!({ "startLineNumber": range.start, "endLineNumberExclusive": range.end });
     let original_model = original.and_then(|original| workbench.editors.model(&original.scheme, &original.path));
     let modified_model = workbench.editors.model(&modified.scheme, &modified.path)?;
-    if shown != (original_model.map_or(0, |model| model.text_model().version_id), modified_model.text_model().version_id) {
+    if versions != (original_model.map_or(0, |model| model.text_model().version_id), modified_model.text_model().version_id) {
         return None;
     }
     let (mut lines, eol) = match original_model {
         Some(model) => (model.document().lines.clone(), model.document().eol),
         None => (vec![String::new()], modified_model.document().eol),
     };
-    let modified_lines = &modified_model.document().lines;
-    if change.original.end > lines.len() + 1 || change.modified.end > modified_lines.len() + 1 {
-        return None;
-    }
-    let replacement = modified_lines[change.modified.start - 1..change.modified.end - 1].to_vec();
+    let replacement = modified_model.document().lines[change.modified.start - 1..change.modified.end - 1].to_vec();
     lines.splice(change.original.start - 1..change.original.end - 1, replacement);
     Some(json!({
         "mapping": { "original": range(change.original), "modified": range(change.modified) },
@@ -513,7 +509,7 @@ mod tests {
             let input = workbench.editors.active_diff().unwrap();
             let computed = input.diff.as_ref().unwrap();
             let selected = selected_mapping(&computed.diff.changes, &workbench.editors.active().unwrap().selections).unwrap();
-            selection_context(workbench, &input.original, &input.modified, &selected, computed.shown).unwrap()["originalWithModifiedChanges"].clone()
+            selection_context(workbench, &input.original, &input.modified, &selected, computed.versions).unwrap()["originalWithModifiedChanges"].clone()
         });
         assert_eq!(staged, json!("one\nALPHA beta gamma delta\nfour\nfive\n"));
         let revert = cx.debug_bounds("diff-hunk-diff-gutter-0-diffEditor.revert-arrow-right").expect("Revert Selection is drawn");
@@ -521,7 +517,7 @@ mod tests {
         let text = workbench.read_with(cx, |workbench, _| workbench.editors.active().unwrap().document().lines.join("\n"));
         assert_eq!(text, "one\nalpha beta gamma DELTA\nfour\nFIVE\n");
 
-        // The original loses its text while the next diff is pending: the second change is past its one line.
+        // The original loses its text while the next diff is pending: the second change follows to past its one line.
         cx.executor().advance_clock(std::time::Duration::from_millis(200));
         draw(cx);
         workbench.update(cx, |workbench, _| {
@@ -535,7 +531,7 @@ mod tests {
             let computed = input.diff.as_ref().unwrap();
             assert!(input.pending_diff.is_some() && workbench.editors.model("file", &a).unwrap().document().lines.len() == 1);
             let selected = selected_mapping(&computed.diff.changes, &[crate::editor::Selection { anchor: Position::new(3, 0), head: Position::new(3, 4) }]).unwrap();
-            assert_eq!(selection_context(workbench, &input.original, &input.modified, &selected, computed.shown), None);
+            assert_eq!(selection_context(workbench, &input.original, &input.modified, &selected, computed.versions), None);
         });
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -574,7 +570,7 @@ mod tests {
         let focused = workbench.read_with(cx, |workbench, _| workbench.editors.active().unwrap().document().path.clone());
         assert_eq!(focused, a, "the original side has the focus");
 
-        // An edit the toolbar is not drawn again for: its change ends past the text, and a press changes nothing.
+        // An edit whose diff is not there yet: a press changes nothing.
         let shorten = |workbench: &mut Workbench| {
             let editor = workbench.editors.active_diff_modified_mut().unwrap();
             editor.set_selections(vec![crate::editor::Selection { anchor: Position::new(1, 0), head: Position::new(5, 0) }]);
@@ -642,7 +638,7 @@ mod tests {
             let diff = workbench.editors.active_diff().unwrap();
             let changes = &diff.diff.as_ref().unwrap().diff.changes;
             assert_eq!(changes.len(), 2, "two distant hunks before staging");
-            hunk_context(workbench, Some(&diff.original), &diff.modified, &changes[0], diff.diff.as_ref().unwrap().shown).unwrap()["originalWithModifiedChanges"].as_str().unwrap().to_owned()
+            hunk_context(workbench, Some(&diff.original), &diff.modified, &changes[0], diff.diff.as_ref().unwrap().versions).unwrap()["originalWithModifiedChanges"].as_str().unwrap().to_owned()
         });
         assert_eq!(staged_after_first, "A1\nmid1\nmid2\nb1\n");
 
@@ -667,7 +663,7 @@ mod tests {
             let diff = workbench.editors.active_diff().unwrap();
             let changes = &diff.diff.as_ref().unwrap().diff.changes;
             assert_eq!(changes.len(), 1, "first hunk disappears from Changes once index reloads");
-            hunk_context(workbench, Some(&diff.original), &diff.modified, &changes[0], diff.diff.as_ref().unwrap().shown).unwrap()["originalWithModifiedChanges"].as_str().unwrap().to_owned()
+            hunk_context(workbench, Some(&diff.original), &diff.modified, &changes[0], diff.diff.as_ref().unwrap().versions).unwrap()["originalWithModifiedChanges"].as_str().unwrap().to_owned()
         });
         assert_eq!(staged_after_second, working_tree, "staging the second hunk preserves the first");
         std::fs::remove_dir_all(dir).unwrap();

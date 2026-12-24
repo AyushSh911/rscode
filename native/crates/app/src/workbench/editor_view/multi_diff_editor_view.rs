@@ -1533,8 +1533,8 @@ impl Workbench {
             changes.push(change);
         }
         let context = |index: usize| -> HunkContext {
-            let (original, modified, change, shown) = (file.original.clone(), modified.clone(), changes[index].clone(), computed.shown);
-            Rc::new(move |workbench| hunk_context(workbench, original.as_ref(), &modified, &change, shown))
+            let (original, modified, change, versions) = (file.original.clone(), modified.clone(), changes[index].clone(), computed.versions);
+            Rc::new(move |workbench| hunk_context(workbench, original.as_ref(), &modified, &change, versions))
         };
         let gutter = self.gutter(format!("multi-diff-gutter-{index}").into(), &actions, items, context, view_top, view_height, cx);
         Some(gutter.absolute().top(px(view_top)).left(px(variant.inset + original_width)).h(px(rows_height(rows, line_height, variant.placeholder_height))))
