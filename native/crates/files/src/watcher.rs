@@ -2478,7 +2478,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// The window drops a watcher whose walk a folder's end would wait for, and starts another (`Watcher::starting`).
+    /// The window drops a watcher whose walk holds back a folder that leaves, and starts another (`Watcher::is_busy`).
     #[cfg(target_os = "linux")]
     #[test]
     fn the_walk_of_a_dropped_watcher_ends() {
