@@ -6,6 +6,8 @@ use std::rc::Rc;
 
 use onig::{MatchParam, Regex, RegexOptions, Region, SearchOptions, Syntax};
 
+use crate::required::{ByteSet, ascii_bytes, required_sets};
+
 /// Rule ids are indexes into `Rules::rules`; the scanner uses these two for a matched `end` or `while`.
 pub const END_RULE_ID: i64 = -1;
 pub const WHILE_RULE_ID: i64 = -2;
@@ -300,6 +302,21 @@ fn pooled_pattern(source: &str, pool: &PatternPool) -> Result<Rc<Pattern>, onig:
     Ok(pattern)
 }
 
+/// The text being scanned: a line, or the part of it up to the end of a capture.
+pub struct Line<'a> {
+    pub text: &'a str,
+    /// Fresh per text, so scanners can cache searches on it.
+    id: u64,
+    /// Of the whole text, not of the rest of it: a lookbehind reads bytes before the start of a search.
+    bytes: ByteSet,
+}
+
+impl<'a> Line<'a> {
+    pub fn new(text: &'a str, id: u64) -> Line<'a> {
+        Line { text, id, bytes: ascii_bytes(text) }
+    }
+}
+
 /// vscode-oniguruma's `OnigScanner`: the leftmost match of all patterns, the first pattern on a tie.
 pub struct Scanner {
     patterns: Vec<ScannerPattern>,
@@ -315,6 +332,8 @@ struct ScannerPattern {
 
 pub struct Pattern {
     regex: Regex,
+    /// A line without a byte of each set has no match.
+    required: Vec<ByteSet>,
     /// Results depend on the search start only through `\G`; others reuse the last search on the same line.
     has_g_anchor: bool,
     last: RefCell<Option<CachedSearch>>,
@@ -327,11 +346,10 @@ struct CachedSearch {
 }
 
 impl Scanner {
-    /// `line_id` names the text: equal ids promise equal text, so cached searches stay valid.
-    pub fn find_next_match(&self, line: &str, line_id: u64, from: usize) -> Option<(i64, Captures)> {
+    pub fn find_next_match(&self, line: &Line, from: usize) -> Option<(i64, Captures)> {
         let mut best: Option<(i64, Captures)> = None;
         for item in &self.patterns {
-            let Some(captures) = item.search(line, line_id, from) else { continue };
+            let Some(captures) = item.search(line, from) else { continue };
             if best.as_ref().is_none_or(|(_, best)| captures[0].0 < best[0].0) {
                 let at_start = captures[0].0 == from;
                 best = Some((item.rule_id, captures));
@@ -345,12 +363,12 @@ impl Scanner {
 }
 
 impl ScannerPattern {
-    fn search(&self, line: &str, line_id: u64, from: usize) -> Option<Captures> {
-        if self.failed_line.get() == line_id {
+    fn search(&self, line: &Line, from: usize) -> Option<Captures> {
+        if self.failed_line.get() == line.id {
             return None;
         }
-        let found = self.pattern.search(line, line_id, from);
-        self.failed_line.set(if found.is_err() && !self.pattern.has_g_anchor { line_id } else { 0 });
+        let found = self.pattern.search(line, from);
+        self.failed_line.set(if found.is_err() && !self.pattern.has_g_anchor { line.id } else { 0 });
         found.ok().flatten()
     }
 }
@@ -358,22 +376,26 @@ impl ScannerPattern {
 impl Pattern {
     fn new(source: &str) -> Result<Pattern, onig::Error> {
         let regex = Regex::with_options(source, RegexOptions::REGEX_OPTION_CAPTURE_GROUP, Syntax::default())?;
-        Ok(Pattern { regex, has_g_anchor: source.contains("\\G"), last: RefCell::new(None) })
+        Ok(Pattern { regex, required: required_sets(source), has_g_anchor: source.contains("\\G"), last: RefCell::new(None) })
     }
 
-    fn search(&self, line: &str, line_id: u64, from: usize) -> Result<Option<Captures>, onig::Error> {
+    fn search(&self, line: &Line, from: usize) -> Result<Option<Captures>, onig::Error> {
         if !self.has_g_anchor
             && let Some(last) = &*self.last.borrow()
-            && last.line_id == line_id
+            && last.line_id == line.id
             && last.from <= from
             && last.captures.as_ref().is_none_or(|captures| captures[0].0 >= from)
         {
             return Ok(last.captures.clone());
         }
+        if self.required.iter().any(|set| set & line.bytes == 0) {
+            debug_assert_eq!(self.regex.search_with_options(line.text, from, line.text.len(), SearchOptions::SEARCH_OPTION_NONE, None), None, "a skipped search matches {:?}", line.text);
+            return Ok(None);
+        }
         let mut region = Region::new();
-        let found = self.regex.search_with_param(line, from, line.len(), SearchOptions::SEARCH_OPTION_NONE, Some(&mut region), MatchParam::default())?;
+        let found = self.regex.search_with_param(line.text, from, line.text.len(), SearchOptions::SEARCH_OPTION_NONE, Some(&mut region), MatchParam::default())?;
         let captures = found.map(|_| (0..region.len()).map(|i| region.pos(i).unwrap_or((usize::MAX, usize::MAX))).collect::<Captures>());
-        *self.last.borrow_mut() = Some(CachedSearch { line_id, from, captures: captures.clone() });
+        *self.last.borrow_mut() = Some(CachedSearch { line_id: line.id, from, captures: captures.clone() });
         Ok(captures)
     }
 }
@@ -406,9 +428,9 @@ mod tests {
         list.push(RegExpSource::new("a", 2));
         list.push(RegExpSource::new("ab", 3));
         let scanner = list.compile_ag(false, false, &PatternPool::default()).unwrap();
-        assert_eq!(scanner.find_next_match("xxabbb", 1, 0), Some((2, vec![(2, 3)])));
-        assert_eq!(scanner.find_next_match("xxabbb", 1, 3), Some((1, vec![(3, 6)])));
-        assert_eq!(scanner.find_next_match("xxabbb", 1, 6), None);
+        assert_eq!(scanner.find_next_match(&Line::new("xxabbb", 1), 0), Some((2, vec![(2, 3)])));
+        assert_eq!(scanner.find_next_match(&Line::new("xxabbb", 1), 3), Some((1, vec![(3, 6)])));
+        assert_eq!(scanner.find_next_match(&Line::new("xxabbb", 1), 6), None);
     }
 
     #[test]
@@ -419,7 +441,7 @@ mod tests {
         list.push(RegExpSource::new("x", 2));
         let scanner = list.compile_ag(false, false, &PatternPool::default()).unwrap();
         let line = format!("{}x", "a".repeat(40));
-        assert_eq!(scanner.find_next_match(&line, 1, 0), Some((2, vec![(40, 41)])));
+        assert_eq!(scanner.find_next_match(&Line::new(&line, 1), 0), Some((2, vec![(40, 41)])));
     }
 
     fn scanner(regex: &str, pool: &PatternPool) -> Rc<Scanner> {
@@ -436,7 +458,7 @@ mod tests {
         let mut list = RegExpSourceList::default();
         list.push(RegExpSource::new("^\\1$", END_RULE_ID));
         list.set_source(0, "^EOF$");
-        assert!(list.compile_ag(false, false, &pool).unwrap().find_next_match("EOF", 1, 0).is_some());
+        assert!(list.compile_ag(false, false, &pool).unwrap().find_next_match(&Line::new("EOF", 1), 0).is_some());
         assert_eq!(pool.borrow().keys().collect::<Vec<_>>(), ["a+"]);
     }
 
@@ -444,17 +466,28 @@ mod tests {
     fn a_rule_searches_again_where_another_rules_search_is_no_answer() {
         let pool = PatternPool::default();
         let (first, second) = (scanner("a\\Kb", &pool), scanner("a\\Kb", &pool));
-        assert_eq!(first.find_next_match("ab", 1, 0), Some((1, vec![(1, 2)])));
-        assert_eq!(second.find_next_match("ab", 1, 1), None);
+        assert_eq!(first.find_next_match(&Line::new("ab", 1), 0), Some((1, vec![(1, 2)])));
+        assert_eq!(second.find_next_match(&Line::new("ab", 1), 1), None);
         // `(*SKIP)` makes the search from 0 pass over the `b`.
         let (first, second) = (scanner("ab(*SKIP)c|b", &pool), scanner("ab(*SKIP)c|b", &pool));
-        assert_eq!(first.find_next_match("abd", 1, 0), None);
-        assert_eq!(second.find_next_match("abd", 1, 1), Some((1, vec![(1, 2)])));
+        assert_eq!(first.find_next_match(&Line::new("abd", 1), 0), None);
+        assert_eq!(second.find_next_match(&Line::new("abd", 1), 1), Some((1, vec![(1, 2)])));
         // The search from 0 fails at the retry limit. It stands for the rest of the line in its own scanner only.
         let (first, second) = (scanner("(?:a|aa)*(?!a)(?<!a)|x", &pool), scanner("(?:a|aa)*(?!a)(?<!a)|x", &pool));
         let line = format!("{}x", "a".repeat(40));
-        assert_eq!(first.find_next_match(&line, 1, 0), None);
-        assert_eq!(first.find_next_match(&line, 1, 40), None);
-        assert_eq!(second.find_next_match(&line, 1, 40), Some((1, vec![(40, 41)])));
+        assert_eq!(first.find_next_match(&Line::new(&line, 1), 0), None);
+        assert_eq!(first.find_next_match(&Line::new(&line, 1), 40), None);
+        assert_eq!(second.find_next_match(&Line::new(&line, 1), 40), Some((1, vec![(40, 41)])));
+    }
+
+    #[test]
+    fn a_line_without_a_byte_the_pattern_needs_is_not_searched() {
+        let scanner = scanner("(?<=a)b(?=\n)", &PatternPool::default());
+        let last_line = || scanner.patterns[0].pattern.last.borrow().as_ref().map_or(0, |last| last.line_id);
+        assert_eq!(scanner.find_next_match(&Line::new("b\n", 1), 0), None);
+        assert_eq!(last_line(), 0);
+        // The `a` is before the start, the line break is the one the tokenizer appends.
+        assert_eq!(scanner.find_next_match(&Line::new("ab\n", 2), 1), Some((1, vec![(1, 2)])));
+        assert_eq!(last_line(), 2);
     }
 }
