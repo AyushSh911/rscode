@@ -54,6 +54,12 @@ test('distribution ships only reviewed local builtins offline and rejects collis
 	}
 });
 
+test('every build ships RSCode Themes', () => {
+	const root = join(import.meta.dir, '../../..');
+	const { extensionDistribution } = JSON.parse(readFileSync(join(root, 'port/product.json'), 'utf8'));
+	expect(distributionBuiltins(join(root, 'extensions'), extensionDistribution, [], [])).toEqual([join(root, 'extensions/rscode-theme')]);
+});
+
 test('the packaged product selects the offline theme even when the checkout has no distribution rules', () => {
 	const root = mkdtempSync(join(tmpdir(), 'product-distribution-'));
 	try {
