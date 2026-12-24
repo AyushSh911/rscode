@@ -945,8 +945,8 @@ impl Workbench {
     }
 
     /// `WorkspaceWatcher.watchWorkspace`: the folders recursively, minus `files.watcherExclude`; the changes reach
-    /// `files_changed`. Called again when the folders change (`onDidChangeWorkspaceFolders`), it keeps the watches of
-    /// the folders that stay: a large one takes seconds to watch again, and its changes are missed until then.
+    /// `files_changed`. Called again when the folders or the settings change, it keeps the watches
+    /// whose path and excludes stay: a large folder takes seconds to watch again, and its changes are missed until then.
     pub fn start_file_watcher(&mut self, cx: &mut Context<Self>) {
         let folders = self.folder.as_ref().map(|tree| tree.workspace.folders.as_slice()).unwrap_or_default();
         let requests = crate::extension_host_start::workspace_watches(folders, &self.settings.lock().unwrap());
