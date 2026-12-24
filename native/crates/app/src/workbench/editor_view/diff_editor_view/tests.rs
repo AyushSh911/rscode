@@ -53,6 +53,7 @@ fn workbench_diff_opens_a_diff_editor_of_two_files(cx: &mut TestAppContext) {
     workbench.update_in(cx, |workbench, window, cx| drop(workbench.execute_command("_workbench.diff", vec![a.clone(), b.clone(), json!("DIFF")], window, cx)));
     cx.run_until_parked();
 
+    assert_eq!(workbench.read_with(cx, |workbench, _| workbench.visible_editor_ids()), ["workbench.editors.textDiffEditor"]);
     let (names, active, changes) = workbench.read_with(cx, |workbench, _| {
         let names: Vec<String> = workbench.editors.editors.iter().map(|editor| workbench.editor_name(editor)).collect();
         let active = workbench.editors.active().unwrap().document().name();
@@ -241,6 +242,41 @@ fn hide_unchanged_regions_collapses_both_sides(cx: &mut TestAppContext) {
     workbench.update_in(cx, |workbench, window, cx| drop(workbench.execute_command("diffEditor.toggleCollapseUnchangedRegions", Vec::new(), window, cx)));
     cx.run_until_parked();
     assert_eq!(state(&workbench, cx), (vec![], 0));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// rscode#1558: a reload from disk is one edit over all the lines between its first and last change, which collapses the
+/// regions inside it. The diff shows the new text and hides its unchanged lines.
+#[gpui::test]
+fn a_reload_from_disk_keeps_the_unchanged_regions_apart(cx: &mut TestAppContext) {
+    use files::watcher::{Change, ChangeType};
+    let (dir, workbench, _receiver, cx) = workbench_in("diff-unchanged-reload", cx);
+    let text = |changed: &[usize], deleted: usize| {
+        let line = |line: usize| if changed.contains(&line) { format!("line {line} x\n") } else { format!("line {line}\n") };
+        (1..=100).filter(|&number| number != deleted).map(line).collect::<String>()
+    };
+    let (left, file) = (dir.join("a.txt"), dir.join("b.txt"));
+    std::fs::write(&left, text(&[], 0)).unwrap();
+    std::fs::write(&file, text(&[46, 84, 94], 0)).unwrap();
+    workbench.update_in(cx, |workbench, window, cx| {
+        workbench.update_setting("diffEditor.hideUnchangedRegions.enabled", json!(true));
+        drop(workbench.execute_command("_workbench.diff", vec![file_uri(&left), file_uri(&file)], window, cx));
+    });
+    cx.run_until_parked();
+    let state = |cx: &mut VisualTestContext| {
+        workbench.read_with(cx, |workbench, _| {
+            let diff = workbench.editors.active_diff().unwrap().diff.as_ref().unwrap();
+            let changes: Vec<String> = diff.diff.changes.iter().map(|change| format!("{}->{}", change.original, change.modified)).collect();
+            (changes, workbench.editors.active().unwrap().folding.hidden().to_vec())
+        })
+    };
+    assert_eq!(state(cx), (vec!["[46,47)->[46,47)".into(), "[84,85)->[84,85)".into(), "[94,95)->[94,95)".into()], vec![0..42, 49..80, 87..90, 97..101]));
+
+    std::fs::write(&file, text(&[46, 84, 92, 94], 40)).unwrap();
+    workbench.update(cx, |workbench, cx| workbench.files_changed(vec![Change { path: file.clone(), kind: ChangeType::Updated }], cx));
+    cx.run_until_parked();
+    let changes = ["[40,41)->[40,40)", "[46,47)->[45,46)", "[84,85)->[83,84)", "[92,93)->[91,92)", "[94,95)->[93,94)"].map(String::from).to_vec();
+    assert_eq!(state(cx), (changes, vec![0..36, 48..79, 96..100]));
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -864,5 +900,32 @@ fn the_sash_resizes_the_sides_of_a_side_by_side_diff(cx: &mut TestAppContext) {
         draw(cx);
         near(split(cx).0, other_split);
     }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// viewZones.ts puts a zone's `domNode` in the lines content, which viewLines.ts moves by the scroll left
+/// (`_linesContent.setLeft`): inline, the deleted lines scroll sideways with the modified editor's lines.
+#[gpui::test]
+fn the_inline_deleted_lines_scroll_sideways_with_the_modified_editor(cx: &mut TestAppContext) {
+    let (dir, workbench, _receiver, cx) = workbench_in("diff-inline-deleted-scroll-left", cx);
+    std::fs::write(dir.join("a.txt"), format!("one\n{}\nthree\n", "d".repeat(300))).unwrap();
+    std::fs::write(dir.join("b.txt"), format!("one\nthree\n{}\n", "x".repeat(300))).unwrap();
+    let (a, b) = (file_uri(&dir.join("a.txt")), file_uri(&dir.join("b.txt")));
+    workbench.update(cx, |workbench, _| workbench.settings.lock().unwrap().update_value_derived("diffEditor.renderSideBySide", Some(&json!(false))).unwrap());
+    workbench.update_in(cx, |workbench, window, cx| drop(workbench.execute_command("_workbench.diff", vec![a, b], window, cx)));
+    cx.run_until_parked();
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+    let before = cx.debug_bounds("diff-deleted-line-2").expect("the deleted line 2 is drawn in a view zone");
+
+    workbench.update(cx, |workbench, cx| {
+        let viewport = workbench.editors.viewport;
+        assert!(workbench.editors.active_mut().unwrap().set_scroll(0., 200., viewport), "the modified line is wider than the viewport");
+        workbench.editor_scrolled(cx);
+    });
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+    let after = cx.debug_bounds("diff-deleted-line-2").expect("the deleted line 2 is drawn in a view zone");
+    assert_eq!(after.left(), before.left() - gpui::px(200.), "the deleted line moves left by the scroll left");
     std::fs::remove_dir_all(dir).unwrap();
 }
