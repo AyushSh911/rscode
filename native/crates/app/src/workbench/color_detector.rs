@@ -2,7 +2,7 @@
 //! extension providers (or the worker's default ones), each drawn as a small color box injected before its range;
 //! `_executeDocumentColorProvider` and `_executeColorPresentationProvider`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 
 use futures::channel::oneshot;
@@ -13,7 +13,7 @@ use super::Workbench;
 use crate::commands::Outcome;
 use crate::default_document_colors::{compute_default_document_colors, default_color_presentations};
 use crate::editor::injected_text::{InjectedText, InjectionOwner, WrapWidth};
-use crate::editor::{OpenEditor, Position, char_column, utf16_column};
+use crate::editor::{OpenEditor, Position, char_column, utf16_column, valid_position};
 use crate::language_feature_debounce::FeatureDebounce;
 use crate::language_features::Candidate;
 
@@ -44,7 +44,8 @@ pub(super) struct EditorColors {
     pub(super) limited: Option<usize>,
     /// `_timeoutTimer`: the next computation, which has not read the text yet.
     timer: Option<Task<()>>,
-    compute: Option<Task<()>>,
+    /// `_computePromise` of each computation that still runs, in the order they started.
+    computes: BTreeMap<u64, Task<()>>,
 }
 
 /// `IColorData`: a color, its range, and the provider that found it (`None`: the default provider).
@@ -54,6 +55,13 @@ pub(super) struct ColorData {
     pub end: Position,
     pub color: [f64; 4],
     pub handle: Option<u64>,
+}
+
+impl ColorData {
+    /// `getValueInRange` validates the range: lines deleted since the colors were found can hold its end.
+    pub(super) fn within(&self, lines: &[String]) -> ColorData {
+        ColorData { start: valid_position(lines, self.start), end: valid_position(lines, self.end), ..self.clone() }
+    }
 }
 
 impl Workbench {
@@ -112,7 +120,8 @@ impl Workbench {
         let Some(editor) = self.editors.editor_by_id(model_id) else { return };
         let enabled = self.color_decorators_enabled(editor);
         let detector = self.color_detector.editors.entry(model_id).or_default();
-        (detector.timer, detector.compute) = (None, None);
+        detector.timer = None;
+        detector.computes.clear();
         detector.limited = None;
         if enabled {
             self.compute_colors_after(Duration::ZERO, model_id, cx);
@@ -137,7 +146,9 @@ impl Workbench {
     }
 
     fn begin_compute_colors(&mut self, model_id: u32, cx: &mut Context<Self>) {
-        self.color_detector.editors.entry(model_id).or_default().timer = None;
+        let detector = self.color_detector.editors.entry(model_id).or_default();
+        detector.timer = None;
+        let serial = detector.computes.last_key_value().map_or(0, |(last, _)| last + 1);
         let Some(editor) = self.editors.editor_by_id(model_id) else { return };
         let (pending, key) = (self.find_color_data(editor, cx), self.color_debounce_key(editor));
         let started = cx.background_executor().now();
@@ -145,18 +156,16 @@ impl Workbench {
             let colors = pending.await.unwrap_or_default();
             let _ = workbench.update(cx, |workbench, cx| {
                 workbench.color_detector.debounce.update(&key, cx.background_executor().now() - started);
-                if !workbench.color_detector.editors.contains_key(&model_id) {
-                    return;
-                }
+                let Some(detector) = workbench.color_detector.editors.get_mut(&model_id) else { return };
+                // An older computation that still runs would replace these colors with those of an older text.
+                detector.computes = detector.computes.split_off(&(serial + 1));
                 workbench.update_color_decorators(model_id, colors);
                 workbench.refresh_language_status(cx);
                 workbench.notify_editor_parts(Some(model_id), cx);
             });
         });
         // `beginCompute` lets an earlier computation end: a provider slower than the typing still shows its colors.
-        if let Some(earlier) = self.color_detector.editors.entry(model_id).or_default().compute.replace(compute) {
-            earlier.detach();
-        }
+        self.color_detector.editors.entry(model_id).or_default().computes.insert(serial, compute);
     }
 
     /// The debounce's key: the model with the providers for it.
@@ -266,8 +275,8 @@ impl Workbench {
     }
 
     /// `ColorDetector.getColorData`: the color whose range holds `position`.
-    pub(super) fn color_data_at(&self, editor: &OpenEditor, position: Position) -> Option<&ColorData> {
-        self.editor_colors(editor).iter().find(|color| color.start <= position && position <= color.end)
+    pub(super) fn color_data_at(&self, editor: &OpenEditor, position: Position) -> Option<ColorData> {
+        self.editor_colors(editor).iter().find(|color| color.start <= position && position <= color.end).map(|color| color.within(&editor.document().lines))
     }
 
     /// `_executeDocumentColorProvider`: `{ range, color: [r, g, b, a] }` of every color of a model.
