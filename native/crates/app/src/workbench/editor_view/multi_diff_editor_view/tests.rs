@@ -195,23 +195,29 @@ fn a_reveal_waits_for_the_diffs_above_unless_the_list_scrolls(cx: &mut TestAppCo
         let (dir, workbench, _receiver, cx) = workbench_in(&format!("multi-diff-reveal-below-{scrolls}"), cx);
         let text = numbered(200).join("\n");
         std::fs::write(dir.join("b.txt"), &text).unwrap();
-        std::fs::write(dir.join("d.txt"), "alpha\nBETA").unwrap();
+        std::fs::write(dir.join("d.txt"), &text).unwrap();
         open_revealing_the_second_file(&dir, &workbench, Value::Null, cx);
         let (owner, options) = hold_the_diff(&workbench, 0, cx);
-        workbench.update(cx, |workbench, cx| {
+        if scrolls {
+            cx.update(|window, _| window.refresh());
+            cx.run_until_parked();
+            let list = workbench.read_with(cx, |workbench, _| workbench.editors.active_multi_diff().unwrap().view_bounds.get());
+            cx.simulate_event(gpui::ScrollEvent { position: list.center(), delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-60.))), ..Default::default() });
+        }
+        let scrolled = workbench.update(cx, |workbench, cx| {
             let input = workbench.active_multi_diff_mut().unwrap();
             assert!(!input.opening.as_ref().unwrap().waiting && input.cursor.is_none(), "the list shows, the reveal waits");
-            if scrolls {
-                input.scroll_top = 1.;
-            }
+            let scrolled = input.scroll_top;
             workbench.diff_computed(owner, crate::diff_editor::ComputedDiff::of("one\ntwo\nthree\nfour", &text, (1, 1), options), cx);
+            scrolled
         });
+        assert_eq!(scrolled > 0., scrolls);
         let (cursor, scroll_top) = workbench.read_with(cx, |workbench, _| {
             let input = workbench.editors.active_multi_diff().unwrap();
             (input.cursor, input.scroll_top)
         });
         match scrolls {
-            true => assert_eq!((cursor, scroll_top), (None, 1.)),
+            true => assert_eq!((cursor, scroll_top), (None, scrolled)),
             false => assert!(cursor.unwrap().0 == 1 && scroll_top > 1000., "{cursor:?} at {scroll_top}"),
         }
         std::fs::remove_dir_all(dir).unwrap();
