@@ -877,7 +877,11 @@ fn unwatch_folders(watches: &Mutex<HashMap<u64, Watch>>, fs_events: &Mutex<Backe
             let watches = watches.lock().unwrap();
             // By the real path: another walk has not entered this one's root through a symbolic link.
             let real = |path: &Path| path.strip_prefix(&removed.root).map_or_else(|_| path.into(), |below| removed.real_root.join(below));
-            let walked = |watch: &Watch, path: &Path| one_folder_at_a_time(watch.recursive, &watch.excludes) && watch.covers_folder(&real(path)).as_deref() == Some(path);
+            // With the folders above it: a walk does not go below one it excludes.
+            let walked = |watch: &Watch, path: &Path| {
+                let mut folders = path.ancestors().take_while(|folder| folder.starts_with(&watch.root));
+                one_folder_at_a_time(watch.recursive, &watch.excludes) && path.starts_with(&watch.root) && folders.all(|folder| watch.covers_folder(&real(folder)).as_deref() == Some(folder))
+            };
             batch.retain(|path| !watches.values().any(|watch| watch.registered && (watch.root == *path || walked(watch, path))));
             // Locked before `watches` is released, so that a watch started meanwhile adds its folders after this batch.
             fs_events.lock().unwrap()
@@ -2342,6 +2346,12 @@ mod tests {
         assert_eq!(watched(&watcher), [dir.clone(), dir.join("a"), dir.join("c/d")]);
         watcher.unwatch(4);
         assert_eq!(watched(&watcher), [dir.clone(), dir.join("a")]);
+        watcher.unwatch(3);
+        // Below a folder the remaining watch excludes, whose own path no pattern matches.
+        watcher.watch(6, &dir.join("c/d"), true, &["never".into()]).unwrap();
+        watcher.watch(7, &dir, true, &["c".into()]).unwrap();
+        watcher.unwatch(6);
+        assert_eq!(watched(&watcher), [dir.clone(), dir.join("a"), dir.join("a/b")]);
         std::fs::remove_dir_all(&dir).unwrap();
         std::fs::remove_dir_all(&linked).unwrap();
     }
