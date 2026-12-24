@@ -3369,9 +3369,8 @@ impl Workbench {
         let border = self.theme.color("editorOverviewRuler.border").filter(|_| !in_multi_diff);
         let background = self.overview_ruler_background(editor);
         // editorOptions.ts `computeLayout`: the overview ruler is as wide as the vertical scrollbar.
-        let Viewport { top_whitespace, line_height, vertical_scrollbar_width: ruler_width, .. } = self.editors.viewport;
-        let zones = editor.shown_zones();
-        let line_top = move |line: usize| top_whitespace + line as f32 * line_height + zones.iter().filter(|zone| zone.0 <= line).map(|zone| zone.1).sum::<f32>();
+        let Viewport { line_height, vertical_scrollbar_width: ruler_width, .. } = self.editors.viewport;
+        let line_top = editor.line_tops(self.editors.viewport);
         canvas(
             |_, _, _| {},
             move |bounds, _, window, _| {

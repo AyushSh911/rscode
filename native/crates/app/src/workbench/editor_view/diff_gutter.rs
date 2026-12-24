@@ -2,6 +2,7 @@
 //! and the `diffEditor/gutter/hunk` actions of extensions (git's Stage Block), shown for the change at the cursor
 //! and for every change while the pointer is over the column. The text diff editor and each multi diff file have one.
 
+use std::rc::Rc;
 
 use gpui::{Bounds, Context, Div, MouseButton, MouseDownEvent, Pixels, SharedString, div, prelude::*, px};
 use serde_json::{Value, json};
@@ -27,14 +28,16 @@ pub(super) struct HunkAction {
     title: String,
 }
 
-/// One change's place in a gutter: its top and height in the gutter, whether it shows without the pointer over the
-/// gutter (the cursor is in it) and its toolbar's context.
+/// One change's place in a gutter: its top and height in the gutter and whether it shows without the pointer over
+/// the gutter (the cursor is in it).
 pub(super) struct GutterItem {
     pub(super) top: f32,
     pub(super) height: f32,
     pub(super) show_always: bool,
-    pub(super) context: Value,
 }
+
+/// `ActionRunnerWithContext`: a toolbar's context, which holds the whole original, is made when an action runs.
+pub(super) type HunkContext = Rc<dyn Fn(&Workbench) -> Value>;
 
 impl Workbench {
     pub(in crate::workbench) fn register_diff_gutter_commands(&mut self) {
@@ -100,9 +103,10 @@ impl Workbench {
         let viewport = self.editors.viewport;
         let cursor = modified.selection().head.line + 1;
         let line_count = modified.document().lines.len();
+        let view_line_top = modified.line_tops(viewport);
         let top_of = |line: usize| match line {
-            line if line < line_count => modified.line_top(modified.view_line(line), viewport),
-            _ => modified.line_top(modified.view_line(line_count - 1), viewport) + viewport.line_height,
+            line if line < line_count => view_line_top(modified.view_line(line)),
+            _ => view_line_top(modified.view_line(line_count - 1)) + viewport.line_height,
         };
         // getTopForLineNumber(includeViewZones): the zones above the line belong to the change.
         let zones_above = |line: usize| match line {
@@ -110,28 +114,32 @@ impl Workbench {
             line if line < line_count => top_of(line) - top_of(line - 1) - viewport.line_height,
             _ => 0.,
         };
-        let item = |change: &diff::LineRangeMapping, show_always: bool, context: Value| {
+        let item = |change: &diff::LineRangeMapping, show_always: bool| {
             let start = change.modified.start - 1;
             let top = top_of(start) - zones_above(start) - modified.scroll.top;
             let bottom = top_of(change.modified.end - 1).max(top_of(start)) - modified.scroll.top;
-            (change.original.start, GutterItem { top, height: bottom - top, show_always, context })
+            (change.original.start, GutterItem { top, height: bottom - top, show_always })
         };
+        let (original_side, modified_side) = (input.original.clone(), input.modified.clone());
         if let Some(selected) = selected_mapping(&computed.diff.changes, &modified.selections) {
-            let context = selection_context(self, &input.original, &input.modified, &selected);
             let actions = self.diff_hunk_actions(input, MenuId::DiffEditorSelectionToolbar);
-            return self.gutter("diff-gutter".into(), &actions, vec![item(&selected, true, context)], 0., viewport.height, cx).h_full();
+            let items = vec![item(&selected, true)];
+            let context: HunkContext = Rc::new(move |workbench| selection_context(workbench, &original_side, &modified_side, &selected));
+            return self.gutter("diff-gutter".into(), &actions, items, |_| context.clone(), 0., viewport.height, cx).h_full();
         }
-        let mut items = Vec::new();
-        for change in &computed.diff.changes {
-            items.push(item(change, change.modified.contains(cursor), hunk_context(self, Some(&input.original), &input.modified, change)));
-        }
+        let items = computed.diff.changes.iter().map(|change| item(change, change.modified.contains(cursor))).collect();
+        let context = |index: usize| -> HunkContext {
+            let (original, modified, change) = (original_side.clone(), modified_side.clone(), computed.diff.changes[index].clone());
+            Rc::new(move |workbench| hunk_context(workbench, Some(&original), &modified, &change))
+        };
         let actions = self.diff_hunk_actions(input, MenuId::DiffEditorHunkToolbar);
-        self.gutter("diff-gutter".into(), &actions, items, 0., viewport.height, cx).h_full()
+        self.gutter("diff-gutter".into(), &actions, items, context, 0., viewport.height, cx).h_full()
     }
 
-    /// A gutter column (`DiffEditorGutter`) of `items`, each with the original start line of its change; the
-    /// column's top is `view_top` in a view `view_height` tall, where the toolbars stay.
-    pub(super) fn gutter(&self, group: SharedString, actions: &[HunkAction], items: Vec<(usize, GutterItem)>, view_top: f32, view_height: f32, cx: &mut Context<Self>) -> Div {
+    /// A gutter column (`DiffEditorGutter`) of `items`, each with the original start line of its change and with
+    /// `context` of its index; the column's top is `view_top` in a view `view_height` tall, where the toolbars stay.
+    #[allow(clippy::too_many_arguments, reason = "the items and their place in the view")]
+    pub(super) fn gutter(&self, group: SharedString, actions: &[HunkAction], items: Vec<(usize, GutterItem)>, context: impl Fn(usize) -> HunkContext, view_top: f32, view_height: f32, cx: &mut Context<Self>) -> Div {
         let mut gutter = div().w(px(GUTTER_WIDTH)).flex_none().relative().overflow_hidden().group(group.clone());
         let separator = self.color("menu.separatorBackground");
         for (index, (original_start, item)) in items.into_iter().enumerate() {
@@ -145,20 +153,22 @@ impl Workbench {
             let count = primary.len() + usize::from(!overflow.is_empty());
             let buttons_top = toolbar_top(view_top + top, height, count as f32 * BUTTON_HEIGHT, view_height) - view_top - top;
             let key = format!("{group}-{index}");
+            let context = context(index);
             let mut buttons = div().flex().flex_col().rounded(px(4.)).bg(self.color("editorGutter.itemBackground"));
             for action in primary {
-                buttons = buttons.child(self.hunk_button(&key, &action.icon, &action.title, &action.command, item.context.clone(), cx));
+                buttons = buttons.child(self.hunk_button(&key, &action.icon, &action.title, &action.command, context.clone(), cx));
             }
             if !overflow.is_empty() {
                 let overflow = overflow.to_vec();
-                let context = item.context.clone();
-                buttons = buttons.child(self.hunk_button(&key, "ellipsis", &crate::nls::localize_key(Some("vs/base/browser/ui/toolbar/toolbar#moreActions"), "More Actions..."), "", Value::Null, cx).on_mouse_down(
+                let menu_context = context.clone();
+                buttons = buttons.child(self.hunk_button(&key, "ellipsis", &crate::nls::localize_key(Some("vs/base/browser/ui/toolbar/toolbar#moreActions"), "More Actions..."), "", context, cx).on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |workbench, event: &MouseDownEvent, window, cx| {
                         cx.stop_propagation();
                         let actions = overflow.iter().map(|action| MenuAction::Command { id: action.command.clone(), title: action.title.clone(), enabled: true, checked: false, alt: None }).collect();
                         let anchor: Bounds<Pixels> = Bounds::new(event.position, Default::default());
-                        workbench.show_context_menu_actions(actions, &Default::default(), anchor, vec![context.clone()], window, cx);
+                        let context = menu_context(workbench);
+                        workbench.show_context_menu_actions(actions, &Default::default(), anchor, vec![context], window, cx);
                     }),
                 ));
             }
@@ -178,7 +188,7 @@ impl Workbench {
         gutter
     }
 
-    fn hunk_button(&self, key: &str, icon: &str, title: &str, command: &str, context: Value, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
+    fn hunk_button(&self, key: &str, icon: &str, title: &str, command: &str, context: HunkContext, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
         let id = SharedString::from(format!("diff-hunk-{key}-{command}-{icon}"));
         let selector = id.clone();
         let mut button = div()
@@ -195,7 +205,8 @@ impl Workbench {
             let command = command.to_string();
             button = button.on_mouse_down(MouseButton::Left, cx.listener(move |workbench, _: &MouseDownEvent, window, cx| {
                 cx.stop_propagation();
-                drop(workbench.execute_command(&command, vec![context.clone()], window, cx));
+                let context = context(workbench);
+                drop(workbench.execute_command(&command, vec![context], window, cx));
             }));
         }
         button

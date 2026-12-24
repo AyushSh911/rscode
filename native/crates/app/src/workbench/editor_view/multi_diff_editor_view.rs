@@ -7,13 +7,14 @@
 //! (editorCommands.ts) and `_workbench.openScmMultiDiffEditor` (scmMultiDiffSourceResolver.ts).
 
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{AnyElement, BoxShadow, Context, Div, FontWeight, Rgba, StyledText, Window, canvas, div, point, prelude::*, px};
 use serde_json::{Value, json};
 
 use super::diff_editor_view::{DiffOwner, char_ranges_with, diagonal_fill};
-use super::diff_gutter::{GutterItem, HunkAction, hunk_context};
+use super::diff_gutter::{GutterItem, HunkAction, HunkContext, hunk_context};
 use super::font_info::EditorFontStyled as _;
 use super::unchanged_regions_view::{BAR_BOX, bar_cursor};
 use crate::diff_editor::unchanged_regions::{RevealPreference, UnchangedDrag};
@@ -1510,7 +1511,7 @@ impl Workbench {
         let variant = self.multi_diff_variant();
         let tops = side_line_tops(rows, ZoneSide::Modified, count, line_height, variant.placeholder_height);
         let content_bottom = tops.iter().rev().find_map(|top| *top).map_or(0., |top| top + line_height);
-        let mut items = Vec::new();
+        let (mut items, mut changes) = (Vec::new(), Vec::new());
         for change in &computed.diff.changes {
             let (start, end) = (change.modified.start - 1, change.modified.end - 1);
             let top = match start {
@@ -1520,10 +1521,14 @@ impl Workbench {
             let bottom = if end < count { tops[end] } else { Some(content_bottom) };
             let (Some(top), Some(bottom)) = (top, bottom) else { continue };
             let show_always = cursor.is_some_and(|line| change.modified.contains(line));
-            let context = hunk_context(self, file.original.as_ref(), modified, change);
-            items.push((change.original.start, GutterItem { top, height: bottom - top, show_always, context }));
+            items.push((change.original.start, GutterItem { top, height: bottom - top, show_always }));
+            changes.push(change);
         }
-        let gutter = self.gutter(format!("multi-diff-gutter-{index}").into(), &actions, items, view_top, view_height, cx);
+        let context = |index: usize| -> HunkContext {
+            let (original, modified, change) = (file.original.clone(), modified.clone(), changes[index].clone());
+            Rc::new(move |workbench| hunk_context(workbench, original.as_ref(), &modified, &change))
+        };
+        let gutter = self.gutter(format!("multi-diff-gutter-{index}").into(), &actions, items, context, view_top, view_height, cx);
         Some(gutter.absolute().top(px(view_top)).left(px(variant.inset + original_width)).h(px(rows_height(rows, line_height, variant.placeholder_height))))
     }
 

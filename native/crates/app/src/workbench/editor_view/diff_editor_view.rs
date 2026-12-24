@@ -20,6 +20,7 @@ use crate::workbench::media_preview::media_kind;
 use crate::commands::Outcome;
 use crate::diff_editor::unchanged_regions::UnchangedRegion;
 use crate::diff_editor::{ComputedDiff, CustomDiff, DIFF_EDITOR_SCHEME, DiffInput, DiffZone, PendingDiff, Side, ZoneContent, ZoneSide, additional_heights, diff_options, next_diff, range_alignment, view_zones};
+use crate::editor::view_zones::ZoneHeights;
 use crate::editor::{OpenEditor, Position, TEST_RESULTS_GROUP, TextDocument, VerticalReveal, expand_tabs};
 use crate::notifications::{Action, Notification, Run, Severity};
 use crate::workbench::host_requests::{selection_range, uri_parts};
@@ -357,21 +358,12 @@ impl Workbench {
             let placed = std::mem::take(&mut input.placed_zones);
             let placed_unchanged = std::mem::take(&mut input.placed_unchanged);
             if let Some(modified) = self.editors.diff_modified_mut(&mut input.modified_editor, &input.modified) {
-                for zone in &placed {
-                    modified.remove_view_zone(zone.0);
-                }
-                for zone in &placed_unchanged {
-                    modified.remove_view_zone(zone.0);
-                }
+                modified.remove_view_zones(placed.iter().map(|zone| zone.0).chain(placed_unchanged.iter().map(|zone| zone.0)));
                 modified.folding.set_hidden_areas(Vec::new());
             }
             if let Some(original) = input.original_editor.as_mut() {
-                for (zone, _) in std::mem::take(&mut input.placed_original_zones) {
-                    original.remove_view_zone(zone);
-                }
-                for (zone, _) in std::mem::take(&mut input.placed_original_unchanged) {
-                    original.remove_view_zone(zone);
-                }
+                let (zones, unchanged) = (std::mem::take(&mut input.placed_original_zones), std::mem::take(&mut input.placed_original_unchanged));
+                original.remove_view_zones(zones.iter().map(|zone| zone.0).chain(unchanged.iter().map(|zone| zone.0)));
                 original.folding.set_hidden_areas(Vec::new());
             }
             if (Some(id) == active || input.embedded)
@@ -1077,7 +1069,7 @@ impl Workbench {
                 zones.push((0., top, top + change.original.len() as f32 * line_height, color));
             }
             if let (Some(color), false) = (insert, change.modified.is_empty()) {
-                let top = line_tops.modified(modified, change.modified.start);
+                let top = line_tops.modified(change.modified.start);
                 zones.push((ONE_OVERVIEW_WIDTH, top, top + change.modified.len() as f32 * line_height, color));
             }
         }
@@ -1134,34 +1126,34 @@ impl Workbench {
     }
 
     /// Where lines start in the aligned layout both editors share.
-    fn aligned_line_tops(&self, input: &DiffInput, modified: &OpenEditor) -> LineTops {
-        let line_height = self.editors.viewport.line_height;
+    fn aligned_line_tops<'a>(&self, input: &DiffInput, modified: &'a OpenEditor) -> LineTops<'a, impl Fn(usize) -> f32 + use<>> {
         let mut original_zones: Vec<(usize, f32)> = input.zones.iter().filter(|zone| zone.side == ZoneSide::Original).map(|zone| (zone.after_line, zone.height)).collect();
         if !input.inline_now
             && let Some(original) = self.editors.model(&input.original.scheme, &input.original.path)
         {
             original_zones.extend(original.view_zones_after_lines());
         }
-        LineTops { line_height, original_zones, viewport: self.editors.viewport, modified_lines: modified.document().lines.len() }
+        LineTops { line_height: self.editors.viewport.line_height, original_zones: ZoneHeights::new(original_zones), editor: modified, modified_top: modified.line_tops(self.editors.viewport), modified_lines: modified.document().lines.len() }
     }
 }
 
-struct LineTops {
+struct LineTops<'a, F> {
     line_height: f32,
-    original_zones: Vec<(usize, f32)>,
-    viewport: crate::editor::Viewport,
+    original_zones: ZoneHeights,
+    editor: &'a OpenEditor,
+    modified_top: F,
     modified_lines: usize,
 }
 
-impl LineTops {
+impl<F: Fn(usize) -> f32> LineTops<'_, F> {
     /// The top of 1-based original line `line` (one past the end for the end of the model).
     fn original(&self, line: usize) -> f32 {
-        (line - 1) as f32 * self.line_height + self.original_zones.iter().filter(|zone| zone.0 < line).map(|zone| zone.1).sum::<f32>()
+        (line - 1) as f32 * self.line_height + self.original_zones.up_to(line - 1)
     }
 
-    fn modified(&self, editor: &OpenEditor, line: usize) -> f32 {
-        let view_line = editor.view_line((line - 1).min(self.modified_lines.saturating_sub(1)));
-        editor.line_top(view_line, self.viewport) + if line - 1 >= self.modified_lines { self.line_height } else { 0. }
+    fn modified(&self, line: usize) -> f32 {
+        let view_line = self.editor.view_line((line - 1).min(self.modified_lines.saturating_sub(1)));
+        (self.modified_top)(view_line) + if line - 1 >= self.modified_lines { self.line_height } else { 0. }
     }
 }
 
