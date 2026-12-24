@@ -1222,6 +1222,17 @@ fn comparefilesbyscore_prefer_shorter_match_bug_103052_color() {
         }
 }
 
+/// Not in upstream: labels that differ only in case go on to the folder, so the order is total (rscode#1712).
+#[test]
+fn compare_items_by_fuzzy_score_is_a_total_order_for_labels_that_differ_only_in_case() {
+    let (x, y, z) = (resource("/x/README.md"), resource("/y/readme.md"), resource("/z/README.md"));
+    for query in ["", "md"] {
+        for order in [[&x, &y, &z], [&x, &z, &y], [&y, &x, &z], [&y, &z, &x], [&z, &x, &y], [&z, &y, &x]] {
+            assert_eq!(sorted(&order, query), [x.clone(), y.clone(), z.clone()], "{query:?} {order:?}");
+        }
+    }
+}
+
 #[test]
 fn comparefilesbyscore_prefer_strict_case_prefix() {
         let resource_a = file("app/constants/color.js");

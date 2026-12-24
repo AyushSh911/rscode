@@ -466,6 +466,8 @@ fn compare_by_match_length(matches_a: Option<&[std::ops::Range<usize>]>, matches
     }
 }
 
+/// `fallbackCompare`, but a label or description that differs only in case, which `compare_anything` finds equal, goes
+/// on to the next comparison. Upstream stops there, which is no total order, and Rust's sorts may panic on one.
 fn fallback_compare(item_a: &ScorerItem, item_b: &ScorerItem, query: &PreparedQuery) -> Ordering {
     let description_length = |item: &ScorerItem| item.description.map_or(0, |description| description.chars().count());
     let length_a = item_a.label.chars().count() + description_length(item_a);
@@ -484,12 +486,19 @@ fn fallback_compare(item_a: &ScorerItem, item_b: &ScorerItem, query: &PreparedQu
     }
 
     let look_for = &query.piece.normalized;
-    if item_a.label != item_b.label {
-        return filters::compare_anything(item_a.label, item_b.label, look_for);
+    // Equal for `compare_anything`, found without its lowercase copies.
+    if !item_a.label.eq_ignore_ascii_case(item_b.label) {
+        let compared_by_label = filters::compare_anything(item_a.label, item_b.label, look_for);
+        if compared_by_label != Ordering::Equal {
+            return compared_by_label;
+        }
     }
     if let (Some(description_a), Some(description_b)) = (item_a.description.filter(|d| !d.is_empty()), item_b.description.filter(|d| !d.is_empty())) {
-        if description_a != description_b {
-            return filters::compare_anything(description_a, description_b, look_for);
+        if !description_a.eq_ignore_ascii_case(description_b) {
+            let compared_by_description = filters::compare_anything(description_a, description_b, look_for);
+            if compared_by_description != Ordering::Equal {
+                return compared_by_description;
+            }
         }
     }
     if let (Some(path_a), Some(path_b)) = (path_a, path_b) {
