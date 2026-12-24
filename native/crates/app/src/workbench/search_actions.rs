@@ -1423,19 +1423,24 @@ impl Workbench {
 
     /// `replaceAll`: confirmed, every match is replaced, the results go and the message tells what was replaced.
     fn replace_all(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Outcome {
-        let result = &self.search.result;
-        if !self.search.replace_active || result.is_empty() {
+        if !self.search.replace_active || self.search.result.is_empty() {
             return Outcome::done();
         }
-        let (occurrences, files) = (result.count(), result.file_count());
-        // An ended search can still start again after a late file change: not over the matches to confirm.
-        if self.search.cancellation.is_none() {
-            self.search.run = None;
+        // What is confirmed is what is on screen: a search that can still change it stops, and starts over after a no.
+        let stopped = [self.search.delayed.take(), self.search.run.take()].into_iter().flatten().any(|task| !task.is_ready());
+        if let Some(cancellation) = self.search.cancellation.take() {
+            cancellation.cancel();
         }
+        self.search.state = SearchUiState::Idle;
+        cx.notify();
+        let (occurrences, files) = (self.search.result.count(), self.search.result.file_count());
         let replace_value = self.search.value(SearchField::Replace).to_string();
         let message = replace_all_confirmation_message(occurrences, files, &replace_value);
         cx.spawn_in(window, async move |workbench, cx| {
             if !confirm(&workbench, cx, PromptLevel::Info, message, None, &crate::nls::localize_key(Some("vs/workbench/contrib/search/browser/searchView#replaceAll.confirm.button"), "&&Replace")).await {
+                if stopped {
+                    let _ = workbench.update_in(cx, |workbench, window, cx| workbench.run_search(true, false, window, cx));
+                }
                 return;
             }
             let _ = workbench.update(cx, |workbench, cx| {

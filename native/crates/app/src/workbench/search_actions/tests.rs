@@ -337,6 +337,45 @@ fn replace_all_writes_every_file_and_clears_the_results(cx: &mut TestAppContext)
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// Replace All replaces the matches its question counts: a running search and one about to start stop for it, and the
+/// search starts over when the answer is no.
+#[gpui::test]
+fn replace_all_during_a_search_replaces_only_the_matches_on_screen(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = search("search-replace-running", cx);
+    workbench.update_in(cx, |workbench, window, cx| {
+        workbench.skip_dialogs = false;
+        workbench.settings.lock().unwrap().update_value("window.dialogStyle", Some(&json!("custom")), config::service::Target::User, None, &[]).unwrap();
+        workbench.open_file(dir.join("a.txt"), true, window, cx);
+    });
+    cx.run_until_parked();
+    let (shown, full) = ([("a.txt".to_string(), 2)], [("a.txt".to_string(), 2), ("sub/b.txt".to_string(), 2)]);
+    for (about_to_start, answer) in [(false, 1), (true, 1), (false, 0)] {
+        workbench.update_in(cx, |workbench, window, cx| {
+            drop(workbench.execute_command("workbench.action.findInFiles", vec![json!({ "query": "alpha", "replace": "omega" })], window, cx));
+            // Only the open editor's matches are there yet.
+            workbench.run_search(true, false, window, cx);
+            if about_to_start {
+                workbench.search.cancellation.take().unwrap().cancel();
+                workbench.search.run = None;
+                workbench.trigger_search(true, Some(Duration::from_millis(300)), window, cx);
+            }
+            drop(workbench.execute_command("search.action.replaceAll", Vec::new(), window, cx));
+        });
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(300));
+        cx.run_until_parked();
+        assert_eq!(result_files(&workbench, &dir, cx), shown, "while it asks");
+        workbench.update(cx, |workbench, cx| workbench.close_custom_dialog(answer, cx));
+        cx.run_until_parked();
+        if answer == 1 {
+            assert_eq!(result_files(&workbench, &dir, cx), full, "after a no");
+        }
+    }
+    assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "omega beta\nomega\n");
+    assert_eq!(std::fs::read_to_string(dir.join("sub/b.txt")).unwrap(), "alphabet alpha\n");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[gpui::test]
 fn replacing_one_match_keeps_the_others_and_dismiss_drops_a_file(cx: &mut TestAppContext) {
     let (dir, workbench, cx) = search("search-replace-one", cx);
