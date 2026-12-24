@@ -391,7 +391,7 @@ fn selection_context(workbench: &Workbench, original: &Side, modified: &Side, ma
 
 /// `DiffEditorSelectionHunkToolbarContext`: the change, the original with the change applied (`computeStagedValue`)
 /// and both resources; an added file's original is an empty model without a resource. `shown`: the models' versions
-/// the change's ranges are for.
+/// the change's ranges are for. A change that followed a deletion of all its text can end past the last line.
 pub(super) fn hunk_context(workbench: &Workbench, original: Option<&Side>, modified: &Side, change: &diff::LineRangeMapping, shown: (u32, u32)) -> Option<Value> {
     let range = |range: diff::LineRange| json!({ "startLineNumber": range.start, "endLineNumberExclusive": range.end });
     let original_model = original.and_then(|original| workbench.editors.model(&original.scheme, &original.path));
@@ -403,7 +403,11 @@ pub(super) fn hunk_context(workbench: &Workbench, original: Option<&Side>, modif
         Some(model) => (model.document().lines.clone(), model.document().eol),
         None => (vec![String::new()], modified_model.document().eol),
     };
-    let replacement = modified_model.document().lines[change.modified.start - 1..change.modified.end - 1].to_vec();
+    let modified_lines = &modified_model.document().lines;
+    if change.original.end > lines.len() + 1 || change.modified.end > modified_lines.len() + 1 {
+        return None;
+    }
+    let replacement = modified_lines[change.modified.start - 1..change.modified.end - 1].to_vec();
     lines.splice(change.original.start - 1..change.original.end - 1, replacement);
     Some(json!({
         "mapping": { "original": range(change.original), "modified": range(change.modified) },
@@ -516,6 +520,23 @@ mod tests {
         cx.simulate_click(revert.center(), gpui::Modifiers::default());
         let text = workbench.read_with(cx, |workbench, _| workbench.editors.active().unwrap().document().lines.join("\n"));
         assert_eq!(text, "one\nalpha beta gamma DELTA\nfour\nFIVE\n");
+
+        // The original loses its text while the next diff is pending: the second change is past its one line.
+        cx.executor().advance_clock(std::time::Duration::from_millis(200));
+        draw(cx);
+        workbench.update(cx, |workbench, _| {
+            let original = workbench.editors.model_mut("file", &a).unwrap();
+            original.set_selections(vec![crate::editor::Selection { anchor: Position::new(0, 0), head: Position::new(4, 0) }]);
+            original.type_text("");
+        });
+        draw(cx);
+        workbench.read_with(cx, |workbench, _| {
+            let input = workbench.editors.active_diff().unwrap();
+            let computed = input.diff.as_ref().unwrap();
+            assert!(input.pending_diff.is_some() && workbench.editors.model("file", &a).unwrap().document().lines.len() == 1);
+            let selected = selected_mapping(&computed.diff.changes, &[crate::editor::Selection { anchor: Position::new(3, 0), head: Position::new(3, 4) }]).unwrap();
+            assert_eq!(selection_context(workbench, &input.original, &input.modified, &selected, computed.shown), None);
+        });
         std::fs::remove_dir_all(dir).unwrap();
     }
 

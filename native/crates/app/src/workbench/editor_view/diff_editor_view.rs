@@ -4,6 +4,7 @@
 //! the two-lane overview ruler (overviewRulerFeature.ts). Opened by `_workbench.diff` (editorCommands.ts).
 
 use std::path::Path;
+use std::rc::Rc;
 use std::time::Duration;
 
 use diff::{LineRange, LinesDiff};
@@ -39,10 +40,12 @@ const INLINE_BREAKPOINT: f32 = 900.;
 /// The Remove Limit action of the stopped-early prompt (an inline action upstream).
 const REMOVE_DIFF_LIMIT: &str = "_diffEditor.removeComputationLimit";
 
-/// Whose diff a pending one is: a diff editor's or one file's of a multi diff editor, by the tab's id and the sides.
+/// Whose diff a pending one is, by the tab's id: a diff editor's or one file's of a multi diff editor.
 #[derive(Clone)]
 pub(super) struct DiffOwner {
     pub id: u32,
+    /// `PendingDiff.key`.
+    pub key: Rc<()>,
     pub original: Option<Side>,
     pub modified: Option<Side>,
 }
@@ -274,6 +277,7 @@ impl Workbench {
 
     /// Starts the diff of `owner`'s models as its next one, `None` while the shown or the pending one will do.
     pub(super) fn start_diff(owner: DiffOwner, versions: (u32, u32), options: diff::DiffOptions, delay: Duration, cx: &mut Context<Self>) -> PendingDiff {
+        let key = owner.key.clone();
         let task = cx.spawn(async move |workbench, cx| {
             if !delay.is_zero() {
                 cx.background_executor().timer(delay).await;
@@ -282,7 +286,7 @@ impl Workbench {
             let computed = cx.background_spawn(async move { ComputedDiff::of(&original, &modified, versions, options) }).await;
             let _ = workbench.update(cx, |workbench, cx| workbench.diff_computed(owner, computed, cx));
         });
-        PendingDiff { versions, options, running: false, edited: cx.background_executor().now(), _task: task }
+        PendingDiff { key, versions, options, running: false, edited: cx.background_executor().now(), _task: task }
     }
 
     fn diff_slot(&mut self, owner: &DiffOwner) -> Option<(&mut Option<ComputedDiff>, &mut Option<PendingDiff>)> {
@@ -290,7 +294,7 @@ impl Workbench {
             return Some((&mut input.diff, &mut input.pending_diff));
         }
         let files = &mut self.editors.multi_diffs.get_mut(&owner.id)?.files;
-        let file = files.iter_mut().find(|file| file.original == owner.original && file.modified == owner.modified)?;
+        let file = files.iter_mut().find(|file| file.pending_diff.as_ref().is_some_and(|pending| Rc::ptr_eq(&pending.key, &owner.key)))?;
         Some((&mut file.diff, &mut file.pending_diff))
     }
 
@@ -380,7 +384,7 @@ impl Workbench {
             {
                 let versions = (original.text_model().version_id, modified.text_model().version_id);
                 if let Some(delay) = next_diff(input.diff.as_ref(), &mut input.pending_diff, versions, options, cx.background_executor().now()) {
-                    let owner = DiffOwner { id, original: Some(input.original.clone()), modified: Some(input.modified.clone()) };
+                    let owner = DiffOwner { id, key: Rc::default(), original: Some(input.original.clone()), modified: Some(input.modified.clone()) };
                     input.pending_diff = Some(Self::start_diff(owner, versions, options, delay, cx));
                 }
                 input.inline_now = !side_by_side;

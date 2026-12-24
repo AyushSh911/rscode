@@ -3,6 +3,7 @@
 //! keeps both sides aligned). Drawn by `workbench/diff_editor_view.rs`.
 
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use diff::{DiffAlgorithm, DiffOptions, LineRange, LineRangeMapping, LinesDiff, RangeMapping};
@@ -176,6 +177,8 @@ fn moved_lines(range: LineRange, (start, end, new_end): (Position, Position, Pos
 
 /// A diff to come: of which versions and options, and its task, which stops when this is dropped.
 pub struct PendingDiff {
+    /// Finds the file again: a multi diff editor can list the same two sides twice.
+    pub key: Rc<()>,
     /// The last ones seen, which a running diff can be behind.
     pub versions: (u32, u32),
     pub options: DiffOptions,

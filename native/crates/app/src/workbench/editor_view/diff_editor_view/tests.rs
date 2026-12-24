@@ -193,7 +193,7 @@ fn the_delay_of_an_edit_made_while_a_diff_runs_starts_with_the_edit(cx: &mut Tes
     wait(150, cx);
     workbench.update(cx, |workbench, cx| {
         let input = &workbench.editors.diffs[&id];
-        let owner = super::DiffOwner { id, original: Some(input.original.clone()), modified: Some(input.modified.clone()) };
+        let owner = super::DiffOwner { id, key: input.pending_diff.as_ref().unwrap().key.clone(), original: Some(input.original.clone()), modified: Some(input.modified.clone()) };
         let computed = crate::diff_editor::ComputedDiff::of("one\ntwo\nthree\nfour", "one\nTWO\nthree\ninserted\nfour", (1, 1), options);
         workbench.diff_computed(owner, computed, cx);
     });
@@ -235,9 +235,14 @@ fn a_first_diff_shows_in_its_group_after_another_one_became_active(cx: &mut Test
         let input = &workbench.editors.diffs[&id];
         assert_eq!(input.zones.len(), 1, "the fill next to the inserted line");
         assert_eq!(input.modified_editor.as_ref().unwrap().selection(), crate::editor::Selection::caret(crate::editor::Position::new(29, 0)));
-        assert!(workbench.editors.reveal_after_layout.is_none(), "nothing is left to reveal in the active group's editor");
     });
     assert_eq!(sent_selection(&receiver), Some(json!(30)));
+    // In a group without a size the reveal waits for the layout of that group's editor.
+    workbench.update(cx, |workbench, _| {
+        workbench.with_group(group, |workbench| workbench.editors.reveal_after_layout = Some(crate::editor::Position::new(29, 0)));
+        assert_eq!(workbench.editors.reveal_after_layout, None);
+        assert_eq!(workbench.with_group(group, |workbench| workbench.editors.reveal_after_layout.take()), Some(crate::editor::Position::new(29, 0)));
+    });
     std::fs::remove_dir_all(dir).unwrap();
 }
 

@@ -139,16 +139,66 @@ fn a_file_that_does_not_load_shows_the_binary_placeholder_and_reveal_scrolls_to_
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-/// Opens a.txt against b.txt and c.txt against d.txt as one source, revealing line 2 of d.txt.
-fn open_revealing_the_second_file(dir: &Path, workbench: &gpui::Entity<Workbench>, cx: &mut VisualTestContext) {
+/// Opens a.txt against b.txt and c.txt against d.txt as one source, revealing `range` of d.txt.
+fn open_revealing_the_second_file(dir: &Path, workbench: &gpui::Entity<Workbench>, range: Value, cx: &mut VisualTestContext) {
     let uri = |name: &str| file_uri(&dir.join(name));
     let options = json!({
         "multiDiffSourceUri": { "scheme": "test", "path": "/source" },
         "title": "Changes",
         "resources": [{ "originalUri": uri("a.txt"), "modifiedUri": uri("b.txt") }, { "originalUri": uri("c.txt"), "modifiedUri": uri("d.txt") }],
-        "reveal": { "modifiedUri": uri("d.txt"), "range": { "startLineNumber": 2, "startColumn": 1, "endLineNumber": 2, "endColumn": 1 } },
+        "reveal": { "modifiedUri": uri("d.txt"), "range": range },
     });
     workbench.update_in(cx, |workbench, window, cx| drop(workbench.execute_command("_workbench.openMultiDiffEditor", vec![options], window, cx)));
+}
+
+fn line_2() -> Value {
+    json!({ "startLineNumber": 2, "startColumn": 1, "endLineNumber": 2, "endColumn": 1 })
+}
+
+/// Lets the second file's diff take longer than the second the editor waits for its diffs, and that second pass.
+fn hold_the_second_diff(workbench: &gpui::Entity<Workbench>, cx: &mut VisualTestContext) -> (super::DiffOwner, diff::DiffOptions) {
+    let pending = |workbench: &Workbench| workbench.editors.active_multi_diff().is_some_and(|input| input.files.iter().all(|file| file.pending_diff.is_some()));
+    while !workbench.read_with(cx, |workbench, _| pending(workbench)) {
+        assert!(cx.executor().tick(), "the diffs start at once");
+    }
+    let held = workbench.update(cx, |workbench, _| {
+        let id = workbench.editors.active_tab().unwrap().model_id;
+        let file = &mut workbench.active_multi_diff_mut().unwrap().files[1];
+        let pending = file.pending_diff.as_mut().unwrap();
+        pending._task = gpui::Task::ready(());
+        (super::DiffOwner { id, key: pending.key.clone(), original: file.original.clone(), modified: file.modified.clone() }, pending.options)
+    });
+    cx.executor().advance_clock(std::time::Duration::from_secs(1));
+    cx.run_until_parked();
+    held
+}
+
+/// multiDiffEditorWidgetImpl.ts `reveal` waits for a diff only to show a range.
+#[gpui::test]
+fn a_reveal_of_a_file_does_not_wait_for_its_diff(cx: &mut TestAppContext) {
+    let (dir, workbench, _receiver, cx) = workbench_in("multi-diff-reveal-file", cx);
+    std::fs::write(dir.join("d.txt"), "alpha\nBETA").unwrap();
+    open_revealing_the_second_file(&dir, &workbench, Value::Null, cx);
+    hold_the_second_diff(&workbench, cx);
+    workbench.read_with(cx, |workbench, _| {
+        let input = workbench.editors.active_multi_diff().unwrap();
+        assert!(input.files[1].pending_diff.is_some());
+        assert_eq!(input.cursor.unwrap().0, 1);
+    });
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A list can name the same two files twice: each row gets its own diff.
+#[gpui::test]
+fn a_pair_listed_twice_gets_both_diffs(cx: &mut TestAppContext) {
+    let (dir, workbench, _receiver, cx) = workbench_in("multi-diff-twice", cx);
+    let pair = json!({ "originalUri": file_uri(&dir.join("a.txt")), "modifiedUri": file_uri(&dir.join("b.txt")) });
+    let options = json!({ "title": "Changes", "resources": [pair, pair] });
+    workbench.update_in(cx, |workbench, window, cx| drop(workbench.execute_command("_workbench.openMultiDiffEditor", vec![options], window, cx)));
+    cx.run_until_parked();
+    let done = workbench.read_with(cx, |workbench, _| workbench.editors.active_multi_diff().unwrap().files.iter().map(|file| file.diff.is_some() && file.pending_diff.is_none()).collect::<Vec<_>>());
+    assert_eq!(done, [true, true]);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// multiDiffEditorWidgetImpl.ts `reveal` cancels the pending one: a file made active meanwhile stays the active one.
@@ -157,21 +207,8 @@ fn a_late_diff_does_not_reveal_over_a_newer_navigation(cx: &mut TestAppContext) 
     for navigates in [false, true] {
         let (dir, workbench, _receiver, cx) = workbench_in(&format!("multi-diff-late-{navigates}"), cx);
         std::fs::write(dir.join("d.txt"), "alpha\nBETA").unwrap();
-        open_revealing_the_second_file(&dir, &workbench, cx);
-        let pending = |workbench: &Workbench| workbench.editors.active_multi_diff().is_some_and(|input| input.files.iter().all(|file| file.pending_diff.is_some()));
-        while !workbench.read_with(cx, |workbench, _| pending(workbench)) {
-            assert!(cx.executor().tick(), "the diffs start at once");
-        }
-        // The second file's diff takes longer than the second the editor waits for its diffs.
-        let (owner, options) = workbench.update(cx, |workbench, _| {
-            let id = workbench.editors.active_tab().unwrap().model_id;
-            let file = &mut workbench.active_multi_diff_mut().unwrap().files[1];
-            let pending = file.pending_diff.as_mut().unwrap();
-            pending._task = gpui::Task::ready(());
-            (super::super::diff_editor_view::DiffOwner { id, original: file.original.clone(), modified: file.modified.clone() }, pending.options)
-        });
-        cx.executor().advance_clock(std::time::Duration::from_secs(1));
-        cx.run_until_parked();
+        open_revealing_the_second_file(&dir, &workbench, line_2(), cx);
+        let (owner, options) = hold_the_second_diff(&workbench, cx);
         workbench.update(cx, |workbench, cx| {
             let input = workbench.active_multi_diff_mut().unwrap();
             assert!(!input.opening.as_ref().unwrap().waiting && input.cursor.is_none(), "the list shows, the reveal waits");
@@ -191,7 +228,7 @@ fn a_late_diff_does_not_reveal_over_a_newer_navigation(cx: &mut TestAppContext) 
 fn a_reveal_in_an_open_editor_waits_for_the_diff_of_an_edited_file(cx: &mut TestAppContext) {
     let (dir, workbench, _receiver, cx) = workbench_in("multi-diff-reveal-edited", cx);
     std::fs::write(dir.join("d.txt"), "alpha\nBETA").unwrap();
-    open_revealing_the_second_file(&dir, &workbench, cx);
+    open_revealing_the_second_file(&dir, &workbench, line_2(), cx);
     cx.run_until_parked();
     let revealed = |cx: &mut VisualTestContext| {
         cx.run_until_parked();
@@ -202,7 +239,7 @@ fn a_reveal_in_an_open_editor_waits_for_the_diff_of_an_edited_file(cx: &mut Test
         workbench.active_multi_diff_mut().unwrap().files[1].modified_editor.as_mut().unwrap().type_text("zero\n");
         cx.notify();
     });
-    open_revealing_the_second_file(&dir, &workbench, cx);
+    open_revealing_the_second_file(&dir, &workbench, line_2(), cx);
     assert!(!revealed(cx));
     cx.executor().advance_clock(std::time::Duration::from_millis(200));
     assert!(revealed(cx));

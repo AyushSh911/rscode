@@ -482,7 +482,8 @@ impl Workbench {
     }
 
     /// Shows an opened multi diff editor once every file has a diff or it `timed_out`, and does its reveal once the
-    /// revealed file's is up to date (`_revealRangeOnceDiffIsComputed`), unless another editor or file became active.
+    /// revealed range's file has an up to date one (`_revealRangeOnceDiffIsComputed`), unless another editor or file
+    /// became active.
     pub(super) fn reveal_opened_multi_diff(&mut self, id: u32, timed_out: bool, cx: &mut Context<Self>) {
         let active = self.editors.active_tab().is_some_and(|tab| tab.model_id == id);
         let Some(input) = self.editors.multi_diffs.get_mut(&id) else { return };
@@ -491,8 +492,10 @@ impl Workbench {
         opening.waiting &= !timed_out && input.files.iter().any(computing);
         let position = |side: &Side| input.files.iter().position(|file| file.modified.as_ref() == Some(side));
         let revealed = opening.reveal.as_ref().and_then(|(side, range)| Some((position(side)?, *range)));
+        // Without a reveal the first change is shown, and a file without a range needs no diff.
+        let needed = revealed.map_or(Some(0), |(file, range)| range.map(|_| file));
         cx.notify();
-        if opening.waiting || input.files.get(revealed.map_or(0, |(file, _)| file)).is_some_and(|file| file.pending_diff.is_some()) {
+        if opening.waiting || needed.and_then(|file| input.files.get(file)).is_some_and(|file| file.pending_diff.is_some()) {
             return;
         }
         let moved = input.cursor != opening.cursor;
@@ -534,7 +537,7 @@ impl Workbench {
                 let version = |model: &Option<std::cell::Ref<TextModel>>| model.as_ref().map_or(0, |model| model.version_id);
                 let versions = (version(&original), version(&modified));
                 if let Some(delay) = next_diff(file.diff.as_ref(), &mut file.pending_diff, versions, options, cx.background_executor().now()) {
-                    let owner = DiffOwner { id, original: file.original.clone(), modified: file.modified.clone() };
+                    let owner = DiffOwner { id, key: Rc::default(), original: file.original.clone(), modified: file.modified.clone() };
                     file.pending_diff = Some(Self::start_diff(owner, versions, options, delay, cx));
                 }
                 file.update(original.as_deref(), modified.as_deref(), counts);
