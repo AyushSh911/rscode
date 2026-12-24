@@ -87,12 +87,12 @@ Tokenization is the hot path a large file makes heavy. TextMate tokenizes the li
 
 | | TextMate | Tree-sitter |
 |---|---|---|
-| First 50 lines colored, grammar loaded (`first colored lines`) | 2.52 ms | 1.73 ms |
-| Loading the grammar (TextMate: with the first lines) | 24.6 ms | 63.3 ms |
-| Whole file tokenized (`whole file`) | 4.98 s | 0.70 s |
-| A keystroke at line 25,000 tokenized again (`keystroke at line 25000`) | 11.1 µs, 1 line | 19.0 ms, 2 chunks |
-| Resident memory after the whole file | +89,600 KiB | +98,864 KiB |
-| Rust heap held | +23,990 KiB | +22,721 KiB |
+| First 50 lines colored, grammar loaded (`first colored lines`) | 1.65 ms, 4.58 M cycles | 1.73 ms |
+| Loading the grammar (TextMate: with the first lines) | 18.5 ms, 51.1 M cycles | 63.3 ms |
+| Whole file tokenized (`whole file`) | 3.33 s, 9.45 G cycles | 0.70 s |
+| A keystroke at line 25,000 tokenized again (`keystroke at line 25000`) | 3.69 µs, 11.0 K cycles, 1 line | 19.0 ms, 2 chunks |
+| Resident memory after the whole file | +45,552 KiB | +98,864 KiB |
+| Rust heap held | +23,915 KiB | +22,721 KiB |
 
 The tree-sitter work is off the main thread; TextMate's is on it, in slices. Tree-sitter's grammar load is mostly the highlights query, which the module cache does not keep.
 
