@@ -588,7 +588,7 @@ impl Grammar {
                 let name_scopes = self.push_scopes(&stack.content_name_scopes, capture_rule.name(Some(line.text), Some(indices)));
                 let content_scopes = self.push_scopes(&name_scopes, capture_rule.content_name(line.text, indices));
                 let stack_clone = stack.push(retokenize_rule, start as isize, -1, false, None, name_scopes, content_scopes);
-                let mut sub_line = Line::new(&line.text[..end], self.new_line_id());
+                let mut sub_line = line.up_to(end, self.new_line_id());
                 self.tokenize_string(&mut sub_line, is_first_line && start == 0, start, stack_clone, tokens, false, None)?;
                 continue;
             }

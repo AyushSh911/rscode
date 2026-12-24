@@ -307,13 +307,19 @@ pub struct Line<'a> {
     pub text: &'a str,
     /// Fresh per text, so scanners can cache searches on it.
     id: u64,
-    /// Of the whole text, not of the rest of it: a lookbehind reads bytes before the start of a search.
+    /// At least those of the whole text, not of the rest of it: a lookbehind reads bytes before the start of a search.
     bytes: ByteSet,
 }
 
 impl<'a> Line<'a> {
     pub fn new(text: &'a str, id: u64) -> Line<'a> {
         Line { text, id, bytes: ascii_bytes(text) }
+    }
+
+    /// The line up to `end`, for a capture. It keeps the bytes of the whole line: reading its own for each capture of a
+    /// long line is quadratic, and more bytes only skip fewer searches.
+    pub fn up_to(&self, end: usize, id: u64) -> Line<'a> {
+        Line { text: &self.text[..end], id, bytes: self.bytes }
     }
 }
 
