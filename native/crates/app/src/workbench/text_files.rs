@@ -965,12 +965,8 @@ impl Workbench {
         // On the watcher's queue: a recursive watch walks every folder below its root before it returns, seconds in a
         // large tree and forever in a mount that does not answer (rscode#848, rscode#1079). Ended ones first, so the
         // old and the new watches of a tree do not count against inotify's limit together (rscode#1641).
-        let mut ended: Vec<_> = self.text_files.watched_folders.extract_if(|request, _| !requests.contains(request)).collect();
-        // Deepest first: the end of a watch starts those it covered, which can be ones that end too.
-        ended.sort_by_key(|((path, _), _)| std::cmp::Reverse(path.as_os_str().len()));
-        for (_, id) in ended {
-            watcher.queue_unwatch(id);
-        }
+        let ended = self.text_files.watched_folders.extract_if(|request, _| !requests.contains(request)).map(|(_, id)| id).collect();
+        watcher.queue_unwatch_all(ended);
         for request in requests {
             if !self.text_files.watched_folders.contains_key(&request) {
                 self.text_files.next_watch += 1;
