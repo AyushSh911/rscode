@@ -658,10 +658,10 @@ struct RipgrepParser {
     has_unnameable: bool,
     /// The `summary` arrived, ripgrep's last message.
     ended: bool,
-    /// ripgrep is named each file, so it reads one past a NUL byte. The file's results wait for its `end`, which tells,
+    /// ripgrep is named each file, so it reads one past a NUL byte. The file's messages wait for its `end`, which tells,
     /// and go: it got the byte after the last search, and the search that follows the change finds what a full one does.
     by_name: bool,
-    held: Vec<TextSearchResult>,
+    held: Vec<Value>,
 }
 
 impl RipgrepParser {
@@ -675,35 +675,19 @@ impl RipgrepParser {
             return Vec::new();
         }
         let Ok(message) = serde_json::from_str::<Value>(line) else { return Vec::new() };
-        let data = &message["data"];
-        // `URI.joinPath(rootFolder, path)` drops the `./` ripgrep puts before each path when it searches `.`.
-        let path = bytes_or_text(&data["path"]);
-        // ripgrep's JSON paths keep Windows' `\` whatever `--path-separator` says.
-        #[cfg(windows)]
-        let path = path.replace('\\', "/");
-        let relative_path = path.strip_prefix("./").unwrap_or(&path).to_string();
         match message["type"].as_str() {
-            Some("match") => {
-                let result = self.create_text_search_match(data, relative_path);
-                self.hold(vec![result])
+            Some("match" | "context") if self.by_name => {
+                self.held.push(message);
+                Vec::new()
             }
-            Some("context") => {
-                let text = bytes_or_text(&data["lines"]);
-                let text = text.strip_suffix("\r\n").or_else(|| text.strip_suffix('\n')).unwrap_or(&text);
-                let start_line = data["line_number"].as_u64().unwrap_or_default() as usize;
-                let results = text
-                    .split('\n')
-                    .enumerate()
-                    .map(|(offset, line)| TextSearchResult::Context { relative_path: relative_path.clone(), text: line.to_string(), line_number: start_line + offset })
-                    .collect();
-                self.hold(results)
-            }
+            Some("match" | "context") => self.results(&message),
             Some("end") => {
+                let data = &message["data"];
                 let has_nul = !data["binary_offset"].is_null();
                 self.has_unnameable |= has_nul || !data["path"]["text"].is_string();
-                self.files.push(relative_path);
+                self.files.push(relative_path(data));
                 let held = std::mem::take(&mut self.held);
-                if has_nul { Vec::new() } else { held }
+                if has_nul { Vec::new() } else { held.iter().flat_map(|message| self.results(message)).collect() }
             }
             Some("summary") => {
                 self.ended = true;
@@ -713,13 +697,21 @@ impl RipgrepParser {
         }
     }
 
-    fn hold(&mut self, results: Vec<TextSearchResult>) -> Vec<TextSearchResult> {
-        if !self.by_name {
-            return results;
+    /// The results of a `match` or `context` message, none once the limit is hit.
+    fn results(&mut self, message: &Value) -> Vec<TextSearchResult> {
+        if self.hit_limit {
+            return Vec::new();
         }
-        self.held.extend(results);
-        // No `end` comes after the last result.
-        if self.hit_limit { std::mem::take(&mut self.held) } else { Vec::new() }
+        let data = &message["data"];
+        let relative_path = relative_path(data);
+        if message["type"] == "match" {
+            return vec![self.create_text_search_match(data, relative_path)];
+        }
+        let text = bytes_or_text(&data["lines"]);
+        let text = text.strip_suffix("\r\n").or_else(|| text.strip_suffix('\n')).unwrap_or(&text);
+        let start_line = data["line_number"].as_u64().unwrap_or_default() as usize;
+        let lines = text.split('\n').enumerate();
+        lines.map(|(offset, line)| TextSearchResult::Context { relative_path: relative_path.clone(), text: line.to_string(), line_number: start_line + offset }).collect()
     }
 
     fn create_text_search_match(&mut self, data: &Value, relative_path: String) -> TextSearchResult {
@@ -766,6 +758,15 @@ impl RipgrepParser {
         let (preview_text, ranges) = text_search_match(&full_text, &ranges, self.preview);
         TextSearchResult::Match { relative_path, preview_text, ranges }
     }
+}
+
+/// `URI.joinPath(rootFolder, path)` drops the `./` ripgrep puts before each path when it searches `.`.
+fn relative_path(data: &Value) -> String {
+    let path = bytes_or_text(&data["path"]);
+    // ripgrep's JSON paths keep Windows' `\` whatever `--path-separator` says.
+    #[cfg(windows)]
+    let path = path.replace('\\', "/");
+    path.strip_prefix("./").unwrap_or(&path).to_string()
 }
 
 /// `bytesOrTextToString`: ripgrep sends text that is not UTF-8 as base64 `bytes`.
@@ -1191,6 +1192,11 @@ mod tests {
         let (found, complete) = run(&query(&folder, "alpha beta"), Some(&files));
         assert_eq!(found.into_keys().collect::<Vec<_>>(), [folder.join("plain.txt")], "the byte came after the search that listed the file");
         assert_eq!(complete.files, None);
+        // With more matches than the limit too, and they do not count for it.
+        std::fs::write(folder.join("nul.txt"), "\0\nalpha beta\nalpha beta\n").unwrap();
+        let limited = Query { max_results: Some(2), ..query(&folder, "alpha beta") };
+        let (found, complete) = run(&limited, Some(&files));
+        assert_eq!((found.into_keys().collect::<Vec<_>>(), complete.limit_hit), (vec![folder.join("plain.txt")], false));
         std::fs::remove_dir_all(folder).unwrap();
     }
 
