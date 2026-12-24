@@ -201,7 +201,7 @@ fn search_with_ripgrep(
                 return false;
             }
         }
-        !parser.hit_limit
+        !parser.is_done()
     })
     .map_err(|error| error.to_string())?;
     if finished.too_many_symlink_loops && !stopped && !parser.hit_limit && !cancellation.is_cancelled() {
@@ -658,36 +658,52 @@ struct RipgrepParser {
     has_unnameable: bool,
     /// The `summary` arrived, ripgrep's last message.
     ended: bool,
-    /// ripgrep is named each file, so it reads one past a NUL byte. The file's messages wait for its `end`, which tells,
+    /// ripgrep is named each file, so it reads one past a NUL byte. The file's results wait for its `end`, which tells,
     /// and go: it got the byte after the last search, and the search that follows the change finds what a full one does.
     by_name: bool,
-    held: Vec<Value>,
+    held: Vec<TextSearchResult>,
+    /// `num_results` without those of `held`.
+    num_released: usize,
 }
 
 impl RipgrepParser {
     fn new(max_results: usize, preview: PreviewOptions) -> Self {
-        RipgrepParser { max_results, preview, num_results: 0, hit_limit: false, files: Vec::new(), has_unnameable: false, ended: false, by_name: false, held: Vec::new() }
+        RipgrepParser { max_results, preview, num_results: 0, hit_limit: false, files: Vec::new(), has_unnameable: false, ended: false, by_name: false, held: Vec::new(), num_released: 0 }
+    }
+
+    /// No result comes any more: the limit is hit, and no file's `end` can take it back.
+    fn is_done(&self) -> bool {
+        self.hit_limit && self.held.is_empty()
     }
 
     fn handle_line(&mut self, line: &str) -> Vec<TextSearchResult> {
         let line = line.trim();
-        if self.hit_limit || line.is_empty() {
+        if self.is_done() || line.is_empty() {
             return Vec::new();
         }
         let Ok(message) = serde_json::from_str::<Value>(line) else { return Vec::new() };
         match message["type"].as_str() {
-            Some("match" | "context") if self.by_name => {
-                self.held.push(message);
+            Some("match" | "context") => {
+                let results = self.results(&message);
+                if !self.by_name {
+                    return results;
+                }
+                self.held.extend(results);
                 Vec::new()
             }
-            Some("match" | "context") => self.results(&message),
             Some("end") => {
                 let data = &message["data"];
                 let has_nul = !data["binary_offset"].is_null();
                 self.has_unnameable |= has_nul || !data["path"]["text"].is_string();
                 self.files.push(relative_path(data));
                 let held = std::mem::take(&mut self.held);
-                if has_nul { Vec::new() } else { held.iter().flat_map(|message| self.results(message)).collect() }
+                if self.by_name && has_nul {
+                    self.num_results = self.num_released;
+                    self.hit_limit = false;
+                    return Vec::new();
+                }
+                self.num_released = self.num_results;
+                held
             }
             Some("summary") => {
                 self.ended = true;
@@ -1198,6 +1214,22 @@ mod tests {
         let (found, complete) = run(&limited, Some(&files));
         assert_eq!((found.into_keys().collect::<Vec<_>>(), complete.limit_hit), (vec![folder.join("plain.txt")], false));
         std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    /// ripgrep reads a named file to its end, however many matches come after the limit.
+    #[test]
+    fn a_named_file_holds_no_more_matches_than_the_limit() {
+        let mut parser = RipgrepParser { by_name: true, ..RipgrepParser::new(2, DEFAULT_PREVIEW_OPTIONS) };
+        for (binary_offset, found) in [(json!(9), 0), (Value::Null, 2)] {
+            for line in 1..=5 {
+                assert!(parser.handle_line(&rg_match("a.txt", "foo", line, &[(0, 3)])).is_empty());
+                assert!(!parser.is_done(), "its end is still to come");
+            }
+            assert_eq!(parser.held.len(), 2);
+            let end = json!({ "type": "end", "data": { "path": { "text": "a.txt" }, "binary_offset": binary_offset } });
+            assert_eq!(parser.handle_line(&end.to_string()).len(), found);
+            assert_eq!(parser.is_done(), found == 2);
+        }
     }
 
     #[test]
