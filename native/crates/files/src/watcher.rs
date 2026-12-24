@@ -34,7 +34,9 @@ pub fn coalesce(events: impl IntoIterator<Item = Change>) -> Vec<Change> {
     let mut coalesced: Vec<Option<Change>> = Vec::new();
     let mut by_key: HashMap<String, usize> = HashMap::new();
     for event in events {
-        let key = event.path.to_string_lossy().to_lowercase();
+        // Linux tells `a` from `A`, as in upstream's `toKey`.
+        let key = event.path.to_string_lossy();
+        let key = if cfg!(target_os = "linux") { key.into_owned() } else { key.to_lowercase() };
         let Some(&index) = by_key.get(&key) else {
             by_key.insert(key, coalesced.len());
             coalesced.push(Some(event));
@@ -628,22 +630,21 @@ impl Registrar {
         self.recursive_roots.lock().unwrap().retain(|id, _| !ids.contains(id));
         let removed: Vec<Watch> = ids.iter().filter_map(|id| watches.remove(id)).filter(|watch| watch.registered).collect();
         drop(watches);
-        self.release(removed);
-    }
-
-    /// Takes the folders of watches that ended out of notify, and starts the watches they covered.
-    fn release(&self, removed: Vec<Watch>) {
         if removed.is_empty() {
             return;
         }
         for watch in &removed {
             unwatch_folders(&self.watches, &self.fs_events, watch);
         }
+        self.start_uncovered(removed.iter().any(|watch| watch.recursive));
+    }
+
+    /// Starts the watches that ended ones covered, `recursive` when one of those was.
+    fn start_uncovered(&self, recursive: bool) {
         // The watches below their paths get their own place in the stream.
         let mut watches = self.watches.lock().unwrap();
         let mut fs_events = self.fs_events.lock().unwrap();
         // A recursive one also gives inotify slots back, for the folders the limit refused.
-        let recursive = removed.iter().any(|watch| watch.recursive);
         let mut uncovered: Vec<u64> = watches.iter().filter(|(_, other)| !other.registered && (!other.suspended || recursive && !other.missing)).map(|(id, _)| *id).collect();
         uncovered.sort_by_key(|id| watches[id].real_root.as_os_str().len());
         let mut suspended = false;
@@ -818,7 +819,7 @@ fn restart_watch(fs_events: &mut Backend, watches: &mut HashMap<u64, Watch>, id:
 }
 
 /// parcelWatcher.ts `onWatchedPathDeleted`: a watch whose own path is deleted is suspended until the path is back.
-/// `removed_links` gets that of a symbolic link as it was: its target can still be there, for `Registrar::release`.
+/// `removed_links` gets that of a symbolic link as it was: its target can still be there, for `Registrar::start_uncovered`.
 fn suspend_deleted_root(watches: &mut HashMap<u64, Watch>, path: &Path, fs_events: &Weak<Mutex<Backend>>, removed_links: &mut Vec<Watch>) -> bool {
     // One that another watch covers goes on reporting the target below a removed link.
     let is_covered_link = |watch: &Watch| watch.recursive && !watch.registered && !watch.suspended && watch.root != watch.real_root && watch.root == path;
@@ -1361,9 +1362,14 @@ fn deliver_batches(receiver: &Receiver<Change>, watches: &Mutex<HashMap<u64, Wat
         if !removed_links.is_empty()
             && let Some(registrar) = polled.registrar()
         {
+            // Before the poller finds a new link at the path: the folders below both have the same names in notify.
+            for link in &removed_links {
+                unwatch_folders(&registrar.watches, &registrar.fs_events, link);
+            }
+            let recursive = removed_links.iter().any(|link| link.recursive);
             // On its own thread: the walk of a large target would hold up the changes of every other folder.
-            let released = std::thread::Builder::new().name("file-watcher-release".into()).spawn(move || registrar.release(removed_links));
-            if let Err(error) = released {
+            let started = std::thread::Builder::new().name("file-watcher-uncovered".into()).spawn(move || registrar.start_uncovered(recursive));
+            if let Err(error) = started {
                 eprintln!("[File Watcher] {error}");
             }
         }
@@ -2167,6 +2173,8 @@ mod tests {
             [change("/a/f", Deleted), change("/a/x.txt", Updated)]
         );
         assert_eq!(coalesce([change("/a/B.txt", Deleted), change("/a/b.txt", Added)]), [change("/a/B.txt", Deleted), change("/a/b.txt", Added)]);
+        let two_files_on_linux = coalesce([change("/a/B.txt", Updated), change("/a/b.txt", Updated)]);
+        assert_eq!(two_files_on_linux.len(), if cfg!(target_os = "linux") { 2 } else { 1 });
     }
 
     #[test]
