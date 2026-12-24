@@ -1586,6 +1586,7 @@ impl Workbench {
         // under the custom title bar) or in full screen (titlebarpart.css `.fullscreen`). Electron's window controls
         // overlay (`native`) and the custom controls (`custom`) both draw minimize, maximize and close; the port draws
         // its own for both.
+        let windows_controls = OS == Os::Windows && !crate::full_screen::is_full_screen(window);
         let linux_controls = draws_frame
             && !crate::full_screen::is_full_screen(window)
             && (self.native_title_bar || !self.window_controls_hidden);
@@ -1815,10 +1816,10 @@ impl Workbench {
                     .when(!compact, |actions| actions.children(self.update_title_bar_entry(update_bar, !auxiliary, cx)))
                     .child(title_bar_toolbar(actions_bar, div().flex().gap(px(4.)).children(actions), cx)),
             )
-            // On Windows and in a frameless Linux window the toolbar ends at the window controls. A child, not
-            // padding: with the 0 flex basis a padding is the area's floor, so the right area would take that much
-            // more than the left and push the center off the middle (titlebarpart.css gives both 20%).
-            .child(div().flex_none().w(px(if OS == Os::Windows || linux_controls { 138. + 12. } else { 12. })));
+            // With the window controls drawn, the toolbar ends at their three 46px buttons. A child, not padding: with the
+            // 0 flex basis a padding is the area's floor, so the right area would take that much more than the left and
+            // push the center off the middle (titlebarpart.css gives both 20%).
+            .child(div().flex_none().w(px(if windows_controls || linux_controls { 138. + 12. } else { 12. })));
         // titlebarPart.ts `updateStyles`: an auxiliary title bar keeps `titleBar.border` under the modern UI.
         let border = self.theme.color("titleBar.border").filter(|_| auxiliary);
         let left = if OS == Os::Windows && !auxiliary && command_center_visible {
@@ -1853,14 +1854,14 @@ impl Workbench {
             .child(right)
             // titlebarPart.ts on Windows: the window controls at the right, and the rest of the bar Windows' caption,
             // which moves, snaps and maximizes the window.
-            .when(OS == Os::Windows, |bar| {
+            .when(windows_controls, |bar| {
                 bar.window_control_area(gpui::WindowControlArea::Drag)
                     .child(div().absolute().right_0().top_0().h_full().child(self.window_controls(foreground, background, window, cx)))
             })
             .when(linux_controls, |bar| bar.child(div().absolute().right_0().top_0().h_full().opacity(opacity).child(self.window_controls(foreground, background, window, cx))))
             // titlebarpart.css `.titlebar-drag-region`: the bar drags the window and a double click runs the system's
             // title bar action; the no-drag parts stop the press before it gets here.
-            .when(!cfg!(target_os = "linux"), |bar| {
+            .when(OS == Os::Macintosh || windows_controls, |bar| {
                 bar.on_mouse_down(MouseButton::Left, |event, window, _| match event.click_count {
                     2 => window.titlebar_double_click(),
                     _ => window.start_window_move(),
