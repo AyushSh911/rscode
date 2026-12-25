@@ -314,6 +314,7 @@ pub fn menu(extensions: &[ScannedExtension]) -> Vec<MenuItem> {
         precondition: Expr::deserialize("!isSessionsWindow"),
         source: None,
     });
+    items.push(MenuItem { id: crate::workbench::add_gitignore::ADD_GITIGNORE.into(), title: "Add Gitignore".into(), category: None, description: None, when: None, precondition: None, source: None });
     // terminal.clipboard.contribution.ts `terminalAvailableWhenClause`, the precondition and so the f1 item's `when`.
     #[cfg(target_os = "linux")]
     let available = "terminalHasBeenCreated || terminalProcessSupported";
