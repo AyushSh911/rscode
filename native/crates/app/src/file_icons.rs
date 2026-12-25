@@ -45,9 +45,8 @@ pub struct FileIconTheme {
     base: Associations,
     light: Associations,
     high_contrast: Associations,
-    /// The icons extensions give the languages the theme has none for.
-    contributed: Associations,
-    contributed_light: Associations,
+    /// The icons extensions give the languages the theme has none for, as the definitions of the dark and the light one.
+    contributed: HashMap<String, [String; 2]>,
     definitions: HashMap<String, IconDefinition>,
     /// The first font's `size`, relative to the label's font size (150% when unset).
     font_scale: f32,
@@ -118,15 +117,15 @@ impl FileIconTheme {
         for extension in extensions {
             for language in extension.description["contributes"]["languages"].as_array().into_iter().flatten() {
                 let (Some(id), Some(light), Some(dark)) = (language["id"].as_str(), language["icon"]["light"].as_str(), language["icon"]["dark"].as_str()) else { continue };
-                let covered = |id| [&self.base, &self.light, &self.high_contrast, &self.contributed].iter().any(|section| section.language_ids.contains_key(id));
-                if covered(id) || id == "jsonc" && covered("json") {
+                if self.contributed.contains_key(id) || [&self.base, &self.light, &self.high_contrast].iter().any(|section| section.language_ids.contains_key(id)) {
                     continue;
                 }
-                for (section, name, path) in [(&mut self.contributed, "dark", dark), (&mut self.contributed_light, "light", light)] {
+                let icons = [("dark", dark), ("light", light)].map(|(name, path)| {
                     let definition = format!("{id}-lang-file-icon {name}");
-                    section.language_ids.insert(id.to_owned(), definition.clone());
-                    self.definitions.insert(definition, IconDefinition { outline: None, image: Some(extension.location.join(path)), mask: None, color: None });
-                }
+                    self.definitions.insert(definition.clone(), IconDefinition { outline: None, image: Some(extension.location.join(path)), mask: None, color: None });
+                    definition
+                });
+                self.contributed.insert(id.to_owned(), icons);
             }
         }
     }
@@ -153,8 +152,7 @@ impl FileIconTheme {
             base: Associations::read(&document),
             light: Associations::read(&document["light"]),
             high_contrast: Associations::read(&document["highContrast"]),
-            contributed: Associations::default(),
-            contributed_light: Associations::default(),
+            contributed: HashMap::new(),
             definitions,
             font_scale,
             uses_current_color: document["usesCurrentColor"] == true,
@@ -272,7 +270,6 @@ impl FileIconTheme {
             if let Some(id) = &section.file {
                 candidates.push((2 + qualifier, id));
             }
-            let language_id = if language_id == "jsonc" && !section.language_ids.contains_key("jsonc") { "json" } else { language_id };
             if let Some(id) = section.language_ids.get(language_id) {
                 candidates.push((3 + qualifier, id));
             }
@@ -286,14 +283,18 @@ impl FileIconTheme {
                 candidates.push((5 + name.matches('.').count() + extra + qualifier, id));
             }
         }
+        // Upstream writes these rules after all of the theme's.
+        if let Some([dark, light]) = self.contributed.get(language_id) {
+            candidates.push(if kind == ThemeKind::Light { (4, light) } else { (3, dark) });
+        }
         self.most_specific(candidates)
     }
 
     fn sections(&self, kind: ThemeKind) -> Vec<(&Associations, usize)> {
         match kind {
-            ThemeKind::Dark => vec![(&self.base, 0), (&self.contributed, 0)],
-            ThemeKind::Light => vec![(&self.base, 0), (&self.light, 1), (&self.contributed, 0), (&self.contributed_light, 1)],
-            ThemeKind::HighContrastDark | ThemeKind::HighContrastLight => vec![(&self.base, 0), (&self.high_contrast, 1), (&self.contributed, 0)],
+            ThemeKind::Dark => vec![(&self.base, 0)],
+            ThemeKind::Light => vec![(&self.base, 0), (&self.light, 1)],
+            ThemeKind::HighContrastDark | ThemeKind::HighContrastLight => vec![(&self.base, 0), (&self.high_contrast, 1)],
         }
     }
 
@@ -318,6 +319,10 @@ impl Associations {
         let map = |key: &str| -> HashMap<String, String> {
             section[key].as_object().into_iter().flatten().filter_map(|(name, id)| Some((name.to_lowercase(), id.as_str()?.to_string()))).collect()
         };
+        let mut language_ids: HashMap<String, String> = section["languageIds"].as_object().into_iter().flatten().filter_map(|(id, icon)| Some((id.clone(), icon.as_str()?.to_string()))).collect();
+        if let (Some(json), false) = (language_ids.get("json").cloned(), language_ids.contains_key("jsonc")) {
+            language_ids.insert("jsonc".into(), json);
+        }
         Associations {
             file: section["file"].as_str().map(str::to_string),
             folder: section["folder"].as_str().map(str::to_string),
@@ -330,7 +335,7 @@ impl Associations {
             root_folder_names_expanded: map("rootFolderNamesExpanded"),
             file_extensions: map("fileExtensions"),
             file_names: map("fileNames"),
-            language_ids: section["languageIds"].as_object().into_iter().flatten().filter_map(|(id, icon)| Some((id.clone(), icon.as_str()?.to_string()))).collect(),
+            language_ids,
         }
     }
 }
@@ -532,6 +537,10 @@ mod tests {
         // The modern themes set `showLanguageModeIcons` to false.
         let modern = FileIconTheme::load(&extensions, "vscode-modern-icons").unwrap();
         assert_eq!(modern.definition_id("a", "test-only", ThemeKind::Dark), Some("_file"));
+        // Only the theme's own `json` icon counts for `jsonc`.
+        let mut plain = FileIconTheme::from_document("plain", Path::new("/plain"), serde_json::json!({})).unwrap();
+        plain.add_language_icons(&[extension("json", serde_json::json!([{ "id": "json", "icon": icon }, { "id": "jsonc", "icon": icon }]))]);
+        assert_eq!(plain.definition_id("a", "jsonc", ThemeKind::Dark), Some("jsonc-lang-file-icon dark"));
     }
 
     #[test]
@@ -586,7 +595,7 @@ mod tests {
             .into_iter()
             .map(|id| (id.to_string(), IconDefinition { outline: None, image: None, mask: None, color: None }))
             .collect();
-        let theme = FileIconTheme { id: String::new(), base, light: Associations::default(), high_contrast: Associations::default(), contributed: Associations::default(), contributed_light: Associations::default(), definitions, font_scale: 1.5, uses_current_color: false, hides_explorer_arrows: false };
+        let theme = FileIconTheme { id: String::new(), base, light: Associations::default(), high_contrast: Associations::default(), contributed: HashMap::new(), definitions, font_scale: 1.5, uses_current_color: false, hides_explorer_arrows: false };
         assert_eq!(theme.definition_id("/w/package.json", "json", ThemeKind::Dark), Some("_json"));
         assert_eq!(theme.definition_id("/w/app/package.json", "json", ThemeKind::Dark), Some("_app_json"));
         assert_eq!(theme.definition_id("/w/app/nested/package.json", "json", ThemeKind::Dark), Some("_json"));
@@ -617,8 +626,7 @@ mod tests {
             base,
             light: Associations::default(),
             high_contrast: Associations::default(),
-            contributed: Associations::default(),
-            contributed_light: Associations::default(),
+            contributed: HashMap::new(),
             definitions,
             font_scale: 1.5,
             uses_current_color: false,
