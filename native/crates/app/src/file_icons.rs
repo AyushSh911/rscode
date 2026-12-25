@@ -45,6 +45,9 @@ pub struct FileIconTheme {
     base: Associations,
     light: Associations,
     high_contrast: Associations,
+    /// The icons extensions give the languages the theme has none for.
+    contributed: Associations,
+    contributed_light: Associations,
     definitions: HashMap<String, IconDefinition>,
     /// The first font's `size`, relative to the label's font size (150% when unset).
     font_scale: f32,
@@ -115,10 +118,11 @@ impl FileIconTheme {
         for extension in extensions {
             for language in extension.description["contributes"]["languages"].as_array().into_iter().flatten() {
                 let (Some(id), Some(light), Some(dark)) = (language["id"].as_str(), language["icon"]["light"].as_str(), language["icon"]["dark"].as_str()) else { continue };
-                if [&self.base, &self.light, &self.high_contrast].iter().any(|section| section.language_ids.contains_key(id)) {
+                let covered = |id| [&self.base, &self.light, &self.high_contrast, &self.contributed].iter().any(|section| section.language_ids.contains_key(id));
+                if covered(id) || id == "jsonc" && covered("json") {
                     continue;
                 }
-                for (section, name, path) in [(&mut self.base, "dark", dark), (&mut self.light, "light", light)] {
+                for (section, name, path) in [(&mut self.contributed, "dark", dark), (&mut self.contributed_light, "light", light)] {
                     let definition = format!("{id}-lang-file-icon {name}");
                     section.language_ids.insert(id.to_owned(), definition.clone());
                     self.definitions.insert(definition, IconDefinition { outline: None, image: Some(extension.location.join(path)), mask: None, color: None });
@@ -149,6 +153,8 @@ impl FileIconTheme {
             base: Associations::read(&document),
             light: Associations::read(&document["light"]),
             high_contrast: Associations::read(&document["highContrast"]),
+            contributed: Associations::default(),
+            contributed_light: Associations::default(),
             definitions,
             font_scale,
             uses_current_color: document["usesCurrentColor"] == true,
@@ -285,9 +291,9 @@ impl FileIconTheme {
 
     fn sections(&self, kind: ThemeKind) -> Vec<(&Associations, usize)> {
         match kind {
-            ThemeKind::Dark => vec![(&self.base, 0)],
-            ThemeKind::Light => vec![(&self.base, 0), (&self.light, 1)],
-            ThemeKind::HighContrastDark | ThemeKind::HighContrastLight => vec![(&self.base, 0), (&self.high_contrast, 1)],
+            ThemeKind::Dark => vec![(&self.base, 0), (&self.contributed, 0)],
+            ThemeKind::Light => vec![(&self.base, 0), (&self.light, 1), (&self.contributed, 0), (&self.contributed_light, 1)],
+            ThemeKind::HighContrastDark | ThemeKind::HighContrastLight => vec![(&self.base, 0), (&self.high_contrast, 1), (&self.contributed, 0)],
         }
     }
 
@@ -510,13 +516,17 @@ mod tests {
         let extensions = [
             scan_extension(&app_root.join("extensions/theme-seti"), true).unwrap(),
             scan_extension(&app_root.join("extensions/theme-modern-icons"), true).unwrap(),
-            extension("first", serde_json::json!([{ "id": "mdx", "icon": icon }, { "id": "typescript", "icon": icon }, { "id": "test-only", "icon": icon }, { "id": "plain" }])),
+            extension("first", serde_json::json!([{ "id": "mdx", "icon": icon }, { "id": "typescript", "icon": icon }, { "id": "test-only", "icon": icon }, { "id": "jsonc", "icon": icon }, { "id": "plain" }])),
             extension("second", serde_json::json!([{ "id": "mdx", "icon": icon }])),
         ];
-        let theme = FileIconTheme::load(&extensions, DEFAULT_ICON_THEME).unwrap();
+        let mut theme = FileIconTheme::load(&extensions, DEFAULT_ICON_THEME).unwrap();
+        // Upstream writes the language rules last, so they win over a high contrast `file` icon of the same specificity.
+        theme.high_contrast.file = Some("_default".into());
         let image = |name: &str, language: &str, kind| theme.definitions[theme.definition_id(name, language, kind).unwrap()].image.clone();
         assert_eq!(image("a.mdx", "mdx", ThemeKind::Dark), Some("/ext/first/dark.svg".into()));
         assert_eq!(image("a.mdx", "mdx", ThemeKind::Light), Some("/ext/first/light.svg".into()));
+        assert_eq!(image("a.mdx", "mdx", ThemeKind::HighContrastDark), Some("/ext/first/dark.svg".into()));
+        assert_eq!(theme.definition_id("a", "jsonc", ThemeKind::Dark), Some("_json"));
         assert_eq!(theme.definition_id("a", "typescript", ThemeKind::Dark), Some("_typescript"));
         assert_eq!(theme.definition_id("a", "plain", ThemeKind::Dark), Some("_default"));
         // The modern themes set `showLanguageModeIcons` to false.
@@ -576,7 +586,7 @@ mod tests {
             .into_iter()
             .map(|id| (id.to_string(), IconDefinition { outline: None, image: None, mask: None, color: None }))
             .collect();
-        let theme = FileIconTheme { id: String::new(), base, light: Associations::default(), high_contrast: Associations::default(), definitions, font_scale: 1.5, uses_current_color: false, hides_explorer_arrows: false };
+        let theme = FileIconTheme { id: String::new(), base, light: Associations::default(), high_contrast: Associations::default(), contributed: Associations::default(), contributed_light: Associations::default(), definitions, font_scale: 1.5, uses_current_color: false, hides_explorer_arrows: false };
         assert_eq!(theme.definition_id("/w/package.json", "json", ThemeKind::Dark), Some("_json"));
         assert_eq!(theme.definition_id("/w/app/package.json", "json", ThemeKind::Dark), Some("_app_json"));
         assert_eq!(theme.definition_id("/w/app/nested/package.json", "json", ThemeKind::Dark), Some("_json"));
@@ -607,6 +617,8 @@ mod tests {
             base,
             light: Associations::default(),
             high_contrast: Associations::default(),
+            contributed: Associations::default(),
+            contributed_light: Associations::default(),
             definitions,
             font_scale: 1.5,
             uses_current_color: false,
