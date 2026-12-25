@@ -592,6 +592,17 @@ impl Workbench {
         parsed
     }
 
+    /// terminalTaskSystem.ts `dependencyFailed`: the Tasks output names the missing dependency, and the task runs without it.
+    fn show_missing_dependency(&mut self, task: &Task, reference: &Value, window: &mut Window, cx: &mut Context<Self>) {
+        let name = reference.as_str().map_or_else(|| reference.to_string(), str::to_owned);
+        let folder = match &task.workspace_folder {
+            Some(folder) if !task.is_user() => crate::debug::uri_string(&exthost::scan::file_uri(folder)),
+            _ => USER_TASKS_GROUP_KEY.to_owned(),
+        };
+        self.log_task_error(&crate::nls::localize_args("vs/workbench/contrib/tasks/browser/terminalTaskSystem#dependencyFailed", "Couldn't resolve dependent task '{0}' in workspace folder '{1}'", &[&name, &folder]));
+        self.show_output_channel(TASKS_OUTPUT_CHANNEL_ID, true, window, cx);
+    }
+
     /// `_outputChannel.append`: configuration errors go to the Tasks output channel.
     fn log_task_error(&self, message: &str) {
         let Some(channel) = self.output.channel(TASKS_OUTPUT_CHANNEL_ID) else { return };
@@ -631,8 +642,20 @@ impl Workbench {
         }
         let fetched = self.fetch_tasks(None, cx);
         cx.spawn_in(window, async move |workbench, cx| {
-            let all = fetched.await.unwrap_or_default();
-            let dependencies: Vec<Task> = task.depends_on.iter().filter_map(|reference| find_task(&all, reference)).collect();
+            let mut all = fetched.await.unwrap_or_default();
+            // `TaskDependency.uriFromSource`: a user task depends on the user's tasks alone.
+            if task.is_user() {
+                all.retain(Task::is_user);
+            }
+            let mut dependencies = Vec::new();
+            for reference in &task.depends_on {
+                match find_folder_task(&all, task.workspace_folder.as_deref(), reference) {
+                    Some(dependency) => dependencies.push(dependency),
+                    None => {
+                        let _ = workbench.update_in(cx, |workbench, window, cx| workbench.show_missing_dependency(&task, reference, window, cx));
+                    }
+                }
+            }
             let ok = run_dependencies(&workbench, cx, dependencies, task.depends_in_sequence).await;
             if !ok {
                 // `executeTask` resolves with no exit code when a dependency failed; `CustomExecutionFinished`.
@@ -1228,6 +1251,15 @@ pub(super) fn find_task(tasks: &[Task], reference: &Value) -> Option<Task> {
     }
 }
 
+/// `ITaskService.getTask(folder, identifier)`: the folder's task, else the user's, never another folder's. Without a
+/// folder, any task.
+pub(super) fn find_folder_task(tasks: &[Task], folder: Option<&Path>, reference: &Value) -> Option<Task> {
+    let Some(folder) = folder else { return find_task(tasks, reference) };
+    let (user, others): (Vec<Task>, Vec<Task>) = tasks.iter().cloned().partition(Task::is_user);
+    let own: Vec<Task> = others.into_iter().filter(|task| task.workspace_folder.as_deref() == Some(folder)).collect();
+    find_task(&own, reference).or_else(|| find_task(&user, reference))
+}
+
 /// `_getGroupedTasks`: configured tasks replace the provided tasks they configure; the rest stay.
 fn merge_tasks(configured: Vec<Task>, provided: Vec<Task>) -> Vec<Task> {
     let mut result: Vec<Task> = Vec::new();
@@ -1381,6 +1413,14 @@ mod tests {
         workbench.update_in(cx, |workbench, window, cx| drop(workbench.run_task_command(json!("b: build"), window, cx)));
         answer_tasks(&host, &[], &execution, cx);
         assert_eq!(running(cx), [("c: build".to_owned(), dir.join("c")), ("b: build".to_owned(), dir.join("b"))]);
+        // debugTaskRunner.ts: a launch does not take another folder's idle run of the same id for its own.
+        workbench.update_in(cx, |workbench, window, cx| {
+            workbench.tasks.active.iter_mut().for_each(|active| active.busy = false);
+            let task = workbench.running_tasks().remove(0);
+            assert!(matches!(workbench.run_task_for_debug(task.clone(), window, cx), DebugTaskWait::Idle));
+            let other = Task { workspace_folder: Some(dir.join("a")), ..task };
+            assert!(matches!(workbench.run_task_for_debug(other, window, cx), DebugTaskWait::Exit(_)));
+        });
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1896,5 +1936,18 @@ mod tests {
         });
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(labels, vec!["folder-a-task", "workspace-task"]);
+    }
+
+    #[test]
+    fn a_folder_s_task_is_its_own_or_the_user_s() {
+        let task = |folder: &str, label: &str, source: &str| Task { label: label.into(), source: json!({ "label": source }), workspace_folder: Some(folder.into()), ..Task::default() };
+        // The user's tasks are in the first folder.
+        let tasks = [task("/a", "build", "User"), task("/a", "lint", "User"), task("/a", "build", "Workspace"), task("/b", "build", "Workspace"), task("/a", "gulp: test", "gulp")];
+        let find = |folder: Option<&str>, label: &str| find_folder_task(&tasks, folder.map(Path::new), &json!(label)).map(|task| (task.workspace_folder.unwrap(), task.source["label"].clone()));
+        assert_eq!(find(Some("/a"), "build"), Some(("/a".into(), json!("Workspace"))));
+        assert_eq!(find(Some("/b"), "build"), Some(("/b".into(), json!("Workspace"))));
+        assert_eq!(find(Some("/b"), "lint"), Some(("/a".into(), json!("User"))));
+        assert_eq!(find(Some("/b"), "gulp: test"), None, "another folder's task");
+        assert!(find(None, "gulp: test").is_some());
     }
 }
