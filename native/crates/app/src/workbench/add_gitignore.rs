@@ -93,6 +93,8 @@ async fn add_picked_template(workbench: &WeakEntity<Workbench>, id: i64, picked:
     };
     let Some(folder) = folder.and_then(|folder| folders.get(folder)) else { return Ok(None) };
     let file = folder.local_path().with_context(|| format!("{} is not a folder on this disk", folder.name))?.join(".gitignore");
+    // Git does not read a .gitignore that is a symbolic link, and a write would change the link's target.
+    anyhow::ensure!(!file.is_symlink(), "{} is a symbolic link, which Git does not read", file.display());
 
     let mut append = false;
     if file.exists() {

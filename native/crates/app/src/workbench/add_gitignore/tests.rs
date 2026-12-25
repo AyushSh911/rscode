@@ -203,6 +203,27 @@ fn a_multi_root_workspace_asks_for_the_folder(cx: &mut TestAppContext) {
     assert!(!fixture.dir.join("one/.gitignore").exists());
 }
 
+/// A repository can carry a link that leads out of the workspace folder, to a file or to a name that is free.
+#[cfg(unix)]
+#[gpui::test]
+fn a_symbolic_link_is_not_written_through(cx: &mut TestAppContext) {
+    let (fixture, workbench, cx) = workbench_on("link", &["project"], cx);
+    let outside = fixture.dir.join("outside");
+    let file = fixture.dir.join("project/.gitignore");
+    std::os::unix::fs::symlink(&outside, &file).unwrap();
+    let url = serve_archive();
+    add_gitignore(&workbench, &url, cx);
+    pick(&workbench, "Rust", cx);
+    assert!(!outside.exists());
+    std::fs::write(&outside, "mine\n").unwrap();
+    add_gitignore(&workbench, &url, cx);
+    pick(&workbench, "Rust", cx);
+    assert_eq!(shown(&workbench, cx), Vec::<String>::new());
+    assert_eq!(std::fs::read_to_string(&outside).unwrap(), "mine\n");
+    let messages = notifications(&workbench, cx);
+    assert!(!messages.is_empty() && messages.iter().all(|message| message.ends_with("is a symbolic link, which Git does not read")), "{messages:?}");
+}
+
 #[gpui::test]
 fn a_failed_download_closes_the_pick_and_keeps_the_file(cx: &mut TestAppContext) {
     let (fixture, workbench, cx) = workbench_on("offline", &["project"], cx);

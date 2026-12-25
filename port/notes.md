@@ -1805,5 +1805,6 @@ Decision (Artur, 2026-12-24): RSCode has the command of the extension codezombie
 
 - The extension asks GitHub's REST API for two folder lists and one file. That API has a rate limit, so the extension also needs a cache, the setting `gitignore.cacheExpirationInterval` and a GitHub sign-in. The port downloads the repository's archive, about 80 KB in one request outside that API, and has none of the three. gibo clones the repository (`utils/utils.go`) and JetBrains' idea-gitignore bundles it as a submodule: a clone leaves a folder to keep up to date, and a bundled copy ages with the release.
 - The pick shows at once and is busy during the download. The file is written after the whole archive arrived, so a failed download leaves an existing `.gitignore` as it was; the extension empties the file first.
+- A `.gitignore` that is a symbolic link gets an error, where the extension writes through it: Git does not read such a file, and a link in a cloned repository can lead out of the workspace folder.
 - Trap: some templates are symbolic links in the archive (Clojure, Fortran and Octave). `exthost/src/targz.rs::Package::files` gives them the contents of their target.
 - Check: `port/tools/checks/cargo-test -p app add_gitignore`.
