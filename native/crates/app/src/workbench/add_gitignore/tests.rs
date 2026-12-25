@@ -6,6 +6,7 @@ use gpui::{Entity, TestAppContext, VisualTestContext};
 use serde_json::json;
 
 use super::ADD_GITIGNORE;
+use crate::commands::Outcome;
 use crate::workbench::Workbench;
 
 fn archive() -> Vec<u8> {
@@ -62,7 +63,7 @@ fn workbench_on<'a>(name: &str, folders: &[&str], cx: &'a mut TestAppContext) ->
 }
 
 fn add_gitignore(workbench: &Entity<Workbench>, url: &str, cx: &mut VisualTestContext) {
-    workbench.update_in(cx, |workbench, window, cx| workbench.add_gitignore(url.into(), window, cx));
+    workbench.update_in(cx, |workbench, window, cx| drop(workbench.add_gitignore(url.into(), window, cx)));
     cx.run_until_parked();
 }
 
@@ -155,7 +156,7 @@ fn a_dismissed_pick_writes_nothing(cx: &mut TestAppContext) {
         cx.run_until_parked();
     };
     let url = serve_archive();
-    workbench.update_in(cx, |workbench, window, cx| workbench.add_gitignore(url.clone(), window, cx));
+    workbench.update_in(cx, |workbench, window, cx| drop(workbench.add_gitignore(url.clone(), window, cx)));
     assert!(workbench.read_with(cx, |workbench, _| workbench.quick_inputs.current().unwrap().busy), "the pick shows while the templates download");
     hide(cx);
     add_gitignore(&workbench, &url, cx);
@@ -164,6 +165,31 @@ fn a_dismissed_pick_writes_nothing(cx: &mut TestAppContext) {
     assert_eq!(shown(&workbench, cx), Vec::<String>::new());
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "mine\n");
     assert_eq!(notifications(&workbench, cx), Vec::<String>::new());
+}
+
+/// The extension's handler is a promise that settles at its end, which `runCommands` waits for.
+#[gpui::test]
+fn the_command_is_pending_until_the_file_is_written(cx: &mut TestAppContext) {
+    let (_fixture, workbench, cx) = workbench_on("pending", &["project"], cx);
+    let url = serve_archive();
+    let Outcome::Pending(mut finished) = workbench.update_in(cx, |workbench, window, cx| workbench.add_gitignore(url, window, cx)) else { panic!("finished before the pick") };
+    cx.run_until_parked();
+    assert_eq!(finished.try_recv(), Ok(None), "the template pick is open");
+    pick(&workbench, "Rust", cx);
+    assert_eq!(finished.try_recv(), Ok(Some(Ok(serde_json::Value::Null))));
+}
+
+/// As the extension's `a` flag does.
+#[gpui::test]
+fn append_creates_a_file_deleted_while_the_pick_is_open(cx: &mut TestAppContext) {
+    let (fixture, workbench, cx) = workbench_on("deleted", &["project"], cx);
+    let file = fixture.dir.join("project/.gitignore");
+    std::fs::write(&file, "mine\n").unwrap();
+    add_gitignore(&workbench, &serve_archive(), cx);
+    pick(&workbench, "Rust", cx);
+    std::fs::remove_file(&file).unwrap();
+    pick(&workbench, "Append", cx);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "\ntarget\n");
 }
 
 #[gpui::test]

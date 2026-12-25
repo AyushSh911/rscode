@@ -30,14 +30,15 @@ struct Template {
 impl Workbench {
     pub(super) fn register_add_gitignore_command(&mut self) {
         self.commands.register(ADD_GITIGNORE, |workbench, _, window, cx| {
-            workbench.add_gitignore(TEMPLATES_URL.into(), window, cx);
-            Outcome::done()
+            workbench.add_gitignore(TEMPLATES_URL.into(), window, cx)
         });
     }
 
-    fn add_gitignore(&mut self, url: String, window: &mut Window, cx: &mut Context<Self>) {
+    /// Pending until the file is written, a pick is dismissed or an error shows, so `runCommands` waits for it.
+    fn add_gitignore(&mut self, url: String, window: &mut Window, cx: &mut Context<Self>) -> Outcome {
         if self.settings.lock().unwrap().workspace.as_ref().is_none_or(|workspace| workspace.folders.is_empty()) {
-            return self.notify_error("No workspace/directory open");
+            self.notify_error("No workspace/directory open");
+            return Outcome::done();
         }
         let mut input = QuickInput::new(0, Kind::QuickPick);
         input.placeholder = Some("Select a .gitignore template".into());
@@ -45,6 +46,7 @@ impl Workbench {
         let picked = self.choose(input, window, cx);
         let id = self.quick_inputs.current().expect("choose shows its input").id;
         let download = cx.background_executor().spawn(async move { download_templates(&url) });
+        let (finished, receiver) = oneshot::channel();
         cx.spawn_in(window, async move |workbench, cx| {
             let added = add_picked_template(&workbench, id, picked, download, cx).await;
             let _ = workbench.update(cx, |workbench, cx| {
@@ -55,8 +57,10 @@ impl Workbench {
                 }
                 cx.notify();
             });
+            let _ = finished.send(Ok(Value::Null));
         })
         .detach();
+        Outcome::Pending(receiver)
     }
 }
 
@@ -141,7 +145,7 @@ fn write_template(file: &Path, content: &[u8], append: bool) -> std::io::Result<
     if !append {
         return std::fs::write(file, content);
     }
-    std::fs::OpenOptions::new().append(true).open(file)?.write_all(&[b"\n", content].concat())
+    std::fs::OpenOptions::new().append(true).create(true).open(file)?.write_all(&[b"\n", content].concat())
 }
 
 #[cfg(test)]
