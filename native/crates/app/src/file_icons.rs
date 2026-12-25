@@ -102,7 +102,29 @@ impl FileIconTheme {
             None => serde_json::from_str(&crate::theme::strip_jsonc(&std::fs::read_to_string(&document_path)?))?,
         };
         let folder = document_path.parent().expect("a theme file has a folder");
-        Self::from_document(id, folder, document)
+        let shows_language_icons = document["showLanguageModeIcons"].as_bool();
+        let mut icons = Self::from_document(id, folder, document)?;
+        if shows_language_icons.unwrap_or_else(|| icons.has_specific_file_icons()) {
+            icons.add_language_icons(extensions);
+        }
+        Ok(icons)
+    }
+
+    /// fileIconThemeData.ts `showLanguageModeIcons`: a language the theme has no icon for shows its `contributes.languages` one.
+    fn add_language_icons(&mut self, extensions: &[ScannedExtension]) {
+        for extension in extensions {
+            for language in extension.description["contributes"]["languages"].as_array().into_iter().flatten() {
+                let (Some(id), Some(light), Some(dark)) = (language["id"].as_str(), language["icon"]["light"].as_str(), language["icon"]["dark"].as_str()) else { continue };
+                if [&self.base, &self.light, &self.high_contrast].iter().any(|section| section.language_ids.contains_key(id)) {
+                    continue;
+                }
+                for (section, name, path) in [(&mut self.base, "dark", dark), (&mut self.light, "light", light)] {
+                    let definition = format!("{id}-lang-file-icon {name}");
+                    section.language_ids.insert(id.to_owned(), definition.clone());
+                    self.definitions.insert(definition, IconDefinition { outline: None, image: Some(extension.location.join(path)), mask: None, color: None });
+                }
+            }
+        }
     }
 
     fn from_document(id: &str, folder: &Path, document: Value) -> anyhow::Result<Self> {
@@ -142,9 +164,13 @@ impl FileIconTheme {
     }
 
     pub fn has_file_icons(&self) -> bool {
-        [&self.base, &self.light, &self.high_contrast].into_iter().any(|section| {
-            section.file.is_some() || !section.file_extensions.is_empty() || !section.file_names.is_empty() || !section.language_ids.is_empty()
-        })
+        self.has_specific_file_icons() || [&self.base, &self.light, &self.high_contrast].into_iter().any(|section| section.file.is_some())
+    }
+
+    fn has_specific_file_icons(&self) -> bool {
+        [&self.base, &self.light, &self.high_contrast]
+            .into_iter()
+            .any(|section| !section.file_extensions.is_empty() || !section.file_names.is_empty() || !section.language_ids.is_empty())
     }
 
     /// fileIconThemeData.ts `hasFolderIcons`.
@@ -474,6 +500,28 @@ mod tests {
         let theme = FileIconTheme::from_document("partial", Path::new("."), document).unwrap();
         assert!(theme.has_file_icons());
         assert_eq!(theme.definition_id("a.js", "javascript", ThemeKind::Light), None);
+    }
+
+    #[test]
+    fn a_language_the_theme_does_not_know_shows_the_icon_of_its_extension() {
+        let extension = |id: &str, languages: Value| ScannedExtension { id: id.into(), location: PathBuf::from("/ext").join(id), description: std::sync::Arc::new(serde_json::json!({ "contributes": { "languages": languages } })) };
+        let icon = serde_json::json!({ "light": "./light.svg", "dark": "./dark.svg" });
+        let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
+        let extensions = [
+            scan_extension(&app_root.join("extensions/theme-seti"), true).unwrap(),
+            scan_extension(&app_root.join("extensions/theme-modern-icons"), true).unwrap(),
+            extension("first", serde_json::json!([{ "id": "mdx", "icon": icon }, { "id": "typescript", "icon": icon }, { "id": "test-only", "icon": icon }, { "id": "plain" }])),
+            extension("second", serde_json::json!([{ "id": "mdx", "icon": icon }])),
+        ];
+        let theme = FileIconTheme::load(&extensions, DEFAULT_ICON_THEME).unwrap();
+        let image = |name: &str, language: &str, kind| theme.definitions[theme.definition_id(name, language, kind).unwrap()].image.clone();
+        assert_eq!(image("a.mdx", "mdx", ThemeKind::Dark), Some("/ext/first/dark.svg".into()));
+        assert_eq!(image("a.mdx", "mdx", ThemeKind::Light), Some("/ext/first/light.svg".into()));
+        assert_eq!(theme.definition_id("a", "typescript", ThemeKind::Dark), Some("_typescript"));
+        assert_eq!(theme.definition_id("a", "plain", ThemeKind::Dark), Some("_default"));
+        // The modern themes set `showLanguageModeIcons` to false.
+        let modern = FileIconTheme::load(&extensions, "vscode-modern-icons").unwrap();
+        assert_eq!(modern.definition_id("a", "test-only", ThemeKind::Dark), Some("_file"));
     }
 
     #[test]
