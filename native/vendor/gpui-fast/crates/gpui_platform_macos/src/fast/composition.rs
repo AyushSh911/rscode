@@ -37,6 +37,7 @@ use objc2::{
 use objc2_app_kit::{
     NSAutoresizingMaskOptions, NSEventType, NSViewLayerContentsRedrawPolicy, NSWindowStyleMask,
 };
+use objc2_core_graphics::CGEvent;
 use objc2_foundation::{NSDefaultRunLoopMode, NSInteger, NSPoint, NSRect, NSSize, NSUInteger};
 use parking_lot::Mutex;
 
@@ -770,10 +771,16 @@ pub(crate) fn continue_window_move(state: &Rc<Mutex<MacWindowState>>, event: Id)
     if kind != NSEventType::LeftMouseDragged {
         return false;
     }
+    // Where the pointer was for this event. `mouseLocation` is where it is now, which is elsewhere
+    // when the event waited in the queue, even past the release.
+    let cg_event: *const CGEvent = unsafe { msg_send![event, CGEvent] };
+    let Some(cg_event) = (unsafe { cg_event.as_ref() }) else {
+        return false;
+    };
+    let pointer = CGEvent::unflipped_location(Some(cg_event));
     // The lock is released: AppKit calls `windowDidMove:` from `setFrameOrigin:`.
     let origin = unsafe {
         let frame: NSRect = msg_send![window, frame];
-        let pointer: NSPoint = msg_send![class!(NSEvent), mouseLocation];
         current
             .next_origin(frame, pointer, visible_top(pointer))
             .map(|origin| {
@@ -795,16 +802,21 @@ unsafe fn visible_top(pointer: NSPoint) -> Option<f64> {
         (0..count).find_map(|index| {
             let screen: Id = msg_send![screens, objectAtIndex: index];
             let frame: NSRect = msg_send![screen, frame];
-            let inside = pointer.x >= frame.origin.x
-                && pointer.x <= frame.origin.x + frame.size.width
-                && pointer.y >= frame.origin.y
-                && pointer.y <= frame.origin.y + frame.size.height;
-            inside.then(|| {
+            on_screen(pointer, frame).then(|| {
                 let visible: NSRect = msg_send![screen, visibleFrame];
                 visible.origin.y + visible.size.height
             })
         })
     }
+}
+
+/// Whether `pointer` is on the screen at `frame`, as `NSMouseInRect`: a screen has its top and left
+/// edges and not the others, so one screen has a point that two share.
+fn on_screen(pointer: NSPoint, frame: NSRect) -> bool {
+    pointer.x >= frame.origin.x
+        && pointer.x < frame.origin.x + frame.size.width
+        && pointer.y > frame.origin.y
+        && pointer.y <= frame.origin.y + frame.size.height
 }
 
 pub(crate) fn native_event_observed(state: &MacWindowState, event: Id) -> bool {

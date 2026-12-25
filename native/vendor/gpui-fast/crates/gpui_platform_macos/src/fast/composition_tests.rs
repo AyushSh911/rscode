@@ -1,4 +1,4 @@
-use super::{WindowMove, whole_scene_layer};
+use super::{WindowMove, on_screen, whole_scene_layer};
 use gpui::{
     AppContext as _, Bounds, ComposedSceneLayer, CompositionSurfaceId, ContentMask, Context,
     DevicePixels, IntoElement, ParentElement as _, PlatformHeadlessRenderer as _, Quad, Render,
@@ -166,4 +166,14 @@ fn a_window_that_appkit_moves_is_left_to_it() {
         Some(949.),
     );
     assert_eq!(origin, None);
+}
+
+#[test]
+fn a_point_on_the_edge_of_two_screens_is_on_one() {
+    let screen = |x: f64, y: f64| NSRect::new(NSPoint::new(x, y), NSSize::new(1512., 982.));
+    let (lower, upper, right) = (screen(0., 0.), screen(0., 982.), screen(1512., 0.));
+    let stacked = NSPoint::new(700., 982.);
+    assert!(on_screen(stacked, lower) && !on_screen(stacked, upper));
+    let beside = NSPoint::new(1512., 500.);
+    assert!(on_screen(beside, right) && !on_screen(beside, lower));
 }
