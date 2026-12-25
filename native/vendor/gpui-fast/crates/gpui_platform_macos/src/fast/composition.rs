@@ -30,10 +30,13 @@ use gpui::{
 use gpui_util::collections::{FxHashMap, FxHashSet};
 use objc2::{
     class, msg_send,
+    rc::Retained,
     runtime::{AnyClass, AnyObject, Bool, ClassBuilder, Sel},
     sel,
 };
-use objc2_app_kit::{NSAutoresizingMaskOptions, NSEventType, NSViewLayerContentsRedrawPolicy};
+use objc2_app_kit::{
+    NSAutoresizingMaskOptions, NSEventType, NSViewLayerContentsRedrawPolicy, NSWindowStyleMask,
+};
 use objc2_foundation::{NSDefaultRunLoopMode, NSInteger, NSPoint, NSRect, NSSize, NSUInteger};
 use parking_lot::Mutex;
 
@@ -81,6 +84,7 @@ pub(crate) struct MacComposition {
     input_order: Rc<Vec<InputLayer>>,
     native_event: usize,
     pointer_capture: PointerCapture,
+    window_move: Option<WindowMove>,
     input_forwarders: FxHashSet<usize>,
     event_result: gpui::DispatchEventResult,
     forwarding_scroll: bool,
@@ -125,6 +129,7 @@ impl MacComposition {
             input_order: Rc::new(Vec::new()),
             native_event: 0,
             pointer_capture: PointerCapture::default(),
+            window_move: None,
             input_forwarders: FxHashSet::default(),
             event_result: gpui::DispatchEventResult {
                 propagate: true,
@@ -674,18 +679,131 @@ pub(crate) fn window_activation_changed(state: &Rc<Mutex<MacWindowState>>, activ
 }
 
 pub(crate) fn start_window_move(state: &Rc<Mutex<MacWindowState>>) {
-    let window = {
+    let (window, press) = {
         let state = state.lock();
         if state.simple_fullscreen_state.is_some() {
             return;
         }
-        state.native_window
+        (
+            state.native_window,
+            state.last_left_mouse_down_event.clone(),
+        )
     };
     clear_pointer_capture(state);
+    // `performWindowDragWithEvent:` takes the press that starts the drag. The current event is
+    // another one when handling the press ran the run loop.
     unsafe {
-        let app: Id = msg_send![class!(NSApplication), sharedApplication];
-        let event: Id = msg_send![app, currentEvent];
+        let event: Id = match &press {
+            Some(press) => Retained::as_ptr(press).cast_mut().cast(),
+            None => {
+                let app: Id = msg_send![class!(NSApplication), sharedApplication];
+                msg_send![app, currentEvent]
+            }
+        };
         let _: () = msg_send![window, performWindowDragWithEvent: event];
+    }
+    let window_move = press.and_then(|press| unsafe {
+        WindowMove::new(window, Retained::as_ptr(&press).cast_mut().cast())
+    });
+    state.lock().fast_composition.window_move = window_move;
+}
+
+/// A window move AppKit was asked for and may not start: macOS 27.2 can end the drag of
+/// `performWindowDragWithEvent:` at once ("Window move completed without beginning"). The window
+/// then still gets the drag's events, and [`continue_window_move`] moves it with them.
+#[derive(Clone, Copy)]
+struct WindowMove {
+    /// The press in the window, which stays under the pointer.
+    press: NSPoint,
+    /// Where the window was last. Anywhere else, AppKit is moving it.
+    origin: NSPoint,
+}
+
+impl WindowMove {
+    unsafe fn new(window: Id, press: Id) -> Option<Self> {
+        unsafe {
+            let movable: Bool = msg_send![window, isMovable];
+            let style: NSWindowStyleMask = msg_send![window, styleMask];
+            if !movable.as_bool() || style.contains(NSWindowStyleMask::FullScreen) {
+                return None;
+            }
+            let frame: NSRect = msg_send![window, frame];
+            let press: NSPoint = msg_send![press, locationInWindow];
+            Some(Self {
+                press,
+                origin: frame.origin,
+            })
+        }
+    }
+
+    /// The origin that keeps the press under `pointer` for the window at `frame`, with its title
+    /// bar below `top`, the menu bar's lower edge. None once AppKit moves the window itself.
+    fn next_origin(&self, frame: NSRect, pointer: NSPoint, top: Option<f64>) -> Option<NSPoint> {
+        if (frame.origin.x - self.origin.x).abs() > 1.
+            || (frame.origin.y - self.origin.y).abs() > 1.
+        {
+            return None;
+        }
+        let y = pointer.y - self.press.y;
+        let y = top.map_or(y, |top| y.min(top - frame.size.height));
+        Some(NSPoint::new(pointer.x - self.press.x, y))
+    }
+}
+
+/// Moves the window with a drag event that AppKit's own window drag did not take. Returns whether
+/// the event was used.
+pub(crate) fn continue_window_move(state: &Rc<Mutex<MacWindowState>>, event: Id) -> bool {
+    let kind: NSEventType = unsafe { msg_send![event, type] };
+    let (window, current) = {
+        // AppKit can re-enter event delivery during a window state update.
+        let Some(mut state) = state.try_lock() else {
+            return false;
+        };
+        let Some(current) = state.fast_composition.window_move else {
+            return false;
+        };
+        if matches!(kind, NSEventType::LeftMouseDown | NSEventType::LeftMouseUp) {
+            state.fast_composition.window_move = None;
+        }
+        (state.native_window, current)
+    };
+    if kind != NSEventType::LeftMouseDragged {
+        return false;
+    }
+    // The lock is released: AppKit calls `windowDidMove:` from `setFrameOrigin:`.
+    let origin = unsafe {
+        let frame: NSRect = msg_send![window, frame];
+        let pointer: NSPoint = msg_send![class!(NSEvent), mouseLocation];
+        current
+            .next_origin(frame, pointer, visible_top(pointer))
+            .map(|origin| {
+                let _: () = msg_send![window, setFrameOrigin: origin];
+                let frame: NSRect = msg_send![window, frame];
+                frame.origin
+            })
+    };
+    state.lock().fast_composition.window_move =
+        origin.map(|origin| WindowMove { origin, ..current });
+    origin.is_some()
+}
+
+/// The top of the area below the menu bar on the screen under `pointer`.
+unsafe fn visible_top(pointer: NSPoint) -> Option<f64> {
+    unsafe {
+        let screens: Id = msg_send![class!(NSScreen), screens];
+        let count: NSUInteger = msg_send![screens, count];
+        (0..count).find_map(|index| {
+            let screen: Id = msg_send![screens, objectAtIndex: index];
+            let frame: NSRect = msg_send![screen, frame];
+            let inside = pointer.x >= frame.origin.x
+                && pointer.x <= frame.origin.x + frame.size.width
+                && pointer.y >= frame.origin.y
+                && pointer.y <= frame.origin.y + frame.size.height;
+            inside.then(|| {
+                let visible: NSRect = msg_send![screen, visibleFrame];
+                visible.origin.y + visible.size.height
+            })
+        })
     }
 }
 
