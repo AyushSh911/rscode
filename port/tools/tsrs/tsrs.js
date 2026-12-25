@@ -58,6 +58,26 @@ function useTsrs(config, plugins) {
 }
 exports.useTsrs = useTsrs;
 
+// What unifiedjs.vscode-mdx 2.0.3 registers through the API of Microsoft's TypeScript extension (its src/extension.js).
+function mdxContributions(mdx) {
+	if (!mdx) return [];
+	const dist = name => path.join(mdx.extensionPath, 'dist', name);
+	return [{
+		contributorId: mdx.id,
+		extensions: ['.mdx'],
+		inferredProjectContribution: {
+			manifest: {
+				name: '@mdx-js/content-mapper',
+				extensions: ['.mdx'],
+				compilerOptions: ['allowJs', 'jsxImportSource'],
+				exec: [process.execPath, dist('mdx-content-mapper.js')],
+			},
+			options: { remarkPlugins: [dist('remark-frontmatter.js'), dist('remark-gfm.js')] },
+		},
+	}];
+}
+exports.mdxContributions = mdxContributions;
+
 let parserWarned = false;
 function readJsonc(file) {
 	let parse;
@@ -105,8 +125,12 @@ exports.create = function (pluginManager, lazyClientHost) {
 			const command = path.join(__dirname, '../tsrs', process.platform === 'win32' ? 'tsrs.exe' : 'tsrs');
 			client = new LanguageClient('tsrs', 'TypeScript (tsrs)', { command, args: ['--lsp', '--stdio'] }, {
 				documentSelector: languages.map(language => ({ language })),
+				// Content mappers run as external processes. The extension is off in Restricted Mode, so only trusted folders reach this.
+				initializationOptions: { runExternalCode: true, nodeExecutablePath: process.execPath },
 			});
 			await client.start();
+			const contributions = mdxContributions(vscode.extensions.getExtension('unifiedjs.vscode-mdx'));
+			await client.sendRequest('custom/setContentMapperContributions', { contributions, openDocuments: [] });
 		} catch (error) {
 			if (!disposed) {
 				console.error('Cannot start tsrs, falling back to tsserver', error);
@@ -117,12 +141,20 @@ exports.create = function (pluginManager, lazyClientHost) {
 	const folders = vscode.workspace.onDidChangeWorkspaceFolders(event => {
 		if (started && keepsTsserver(event.added.map(folder => folder.uri.fsPath))) void lazyClientHost.value;
 	});
+	const activation = new (require('./utils/lazy').Lazy)(start);
+	// tsserver cannot type MDX, so an MDX file alone never starts it.
+	const startForMdx = document => {
+		if (!started && document.languageId === 'mdx' && !keepsTsserver(rootPaths())) void activation.value;
+	};
+	const opened = vscode.workspace.onDidOpenTextDocument(startForMdx);
+	vscode.workspace.textDocuments.forEach(startForMdx);
 	return {
-		activation: new (require('./utils/lazy').Lazy)(start),
+		activation,
 		dispose() {
 			if (disposed) return;
 			disposed = true;
 			folders.dispose();
+			opened.dispose();
 			client?.dispose().catch(error => console.error('Cannot stop tsrs', error));
 		},
 	};

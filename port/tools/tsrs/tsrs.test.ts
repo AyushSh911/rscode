@@ -2,7 +2,7 @@ import { expect, test } from 'bun:test';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { readJsonc, removedTs7Option, useTsrs, workspaceRemovedOption } from './tsrs.js';
+import { mdxContributions, readJsonc, removedTs7Option, useTsrs, workspaceRemovedOption } from './tsrs.js';
 
 const settings = (values: Record<string, unknown>) => ({ get: (name: string, fallback?: unknown) => values[name] ?? fallback });
 
@@ -13,6 +13,13 @@ test('the bundled tsrs is the default unless the window needs tsserver', () => {
 	for (const key of ['js/ts.tsdk.path', 'typescript.tsdk', 'js/ts.tsserver.node.path', 'typescript.tsserver.nodePath']) {
 		expect(useTsrs(settings({ [key]: 'custom' }), [])).toBe(false);
 	}
+});
+
+test('MDX is mapped by the files of the MDX extension, and by none when it is disabled', () => {
+	expect(mdxContributions(undefined)).toEqual([]);
+	const [{ inferredProjectContribution: { manifest, options } }] = mdxContributions({ id: 'unifiedjs.vscode-mdx', extensionPath: '/mdx' });
+	expect(manifest.exec).toEqual([process.execPath, join('/mdx/dist/mdx-content-mapper.js')]);
+	expect(options.remarkPlugins).toEqual([join('/mdx/dist/remark-frontmatter.js'), join('/mdx/dist/remark-gfm.js')]);
 });
 
 const find = (files: Record<string, unknown>, file = '/p/tsconfig.json') => removedTs7Option(file, path => files[path] as object | undefined);
