@@ -459,6 +459,10 @@ unsafe fn build_window_class(name: &CStr, superclass: &AnyClass) -> *const AnyCl
             window_did_exit_fullscreen as extern "C" fn(_, Sel, *mut AnyObject),
         );
         decl.add_method(
+            sel!(windowWillMove:),
+            window_will_move as extern "C" fn(_, Sel, *mut AnyObject),
+        );
+        decl.add_method(
             sel!(windowDidMove:),
             window_did_move as extern "C" fn(_, Sel, *mut AnyObject),
         );
@@ -3546,6 +3550,11 @@ fn ns_error_description(error: *mut AnyObject) -> String {
         let description: *mut AnyObject = msg_send![error, localizedDescription];
         description.to_str().to_owned()
     }
+}
+
+extern "C" fn window_will_move(this: &AnyObject, _: Sel, _: *mut AnyObject) {
+    let window_state = unsafe { get_window_state(this) };
+    crate::fast::composition::window_move_began(&window_state);
 }
 
 extern "C" fn window_did_move(this: &AnyObject, _: Sel, _: *mut AnyObject) {

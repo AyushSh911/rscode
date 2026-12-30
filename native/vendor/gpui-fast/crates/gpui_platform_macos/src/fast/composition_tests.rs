@@ -1,4 +1,4 @@
-use super::{WindowMove, on_screen, whole_scene_layer};
+use super::{dragged_origin, on_screen, whole_scene_layer};
 use gpui::{
     AppContext as _, Bounds, ComposedSceneLayer, CompositionSurfaceId, ContentMask, Context,
     DevicePixels, IntoElement, ParentElement as _, PlatformHeadlessRenderer as _, Quad, Render,
@@ -126,46 +126,18 @@ fn partial_or_split_layers_require_replay_even_when_primitives_match() {
     assert!(whole_scene_layer(&empty, &[layer(vec![0..0]), layer(vec![0..0])]).is_none());
 }
 
-/// A 700 by 400 window whose title bar was pressed while it was at (406, 315).
-fn pressed_window_move() -> WindowMove {
-    WindowMove {
-        press: NSPoint::new(350., 385.),
-        origin: NSPoint::new(406., 315.),
-    }
-}
-
-fn window_frame(x: f64, y: f64) -> NSRect {
-    NSRect::new(NSPoint::new(x, y), NSSize::new(700., 400.))
+#[test]
+fn a_dragged_window_keeps_the_press_under_the_pointer() {
+    let press = NSPoint::new(350., 385.);
+    let origin = dragged_origin(press, 400., NSPoint::new(836., 660.), Some(949.));
+    assert_eq!(origin, NSPoint::new(486., 275.));
 }
 
 #[test]
-fn a_window_move_keeps_the_press_under_the_pointer() {
-    let origin = pressed_window_move().next_origin(
-        window_frame(406., 315.),
-        NSPoint::new(836., 660.),
-        Some(949.),
-    );
-    assert_eq!(origin, Some(NSPoint::new(486., 275.)));
-}
-
-#[test]
-fn a_window_move_stops_below_the_menu_bar() {
-    let origin = pressed_window_move().next_origin(
-        window_frame(406., 315.),
-        NSPoint::new(836., 981.),
-        Some(949.),
-    );
-    assert_eq!(origin, Some(NSPoint::new(486., 549.)));
-}
-
-#[test]
-fn a_window_that_appkit_moves_is_left_to_it() {
-    let origin = pressed_window_move().next_origin(
-        window_frame(426., 315.),
-        NSPoint::new(836., 660.),
-        Some(949.),
-    );
-    assert_eq!(origin, None);
+fn a_dragged_window_stops_below_the_menu_bar() {
+    let press = NSPoint::new(350., 385.);
+    let origin = dragged_origin(press, 400., NSPoint::new(836., 981.), Some(949.));
+    assert_eq!(origin, NSPoint::new(486., 549.));
 }
 
 #[test]

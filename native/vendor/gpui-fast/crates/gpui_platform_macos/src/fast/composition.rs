@@ -85,7 +85,7 @@ pub(crate) struct MacComposition {
     input_order: Rc<Vec<InputLayer>>,
     native_event: usize,
     pointer_capture: PointerCapture,
-    window_move: Option<WindowMove>,
+    window_move_press: Option<NSPoint>,
     input_forwarders: FxHashSet<usize>,
     event_result: gpui::DispatchEventResult,
     forwarding_scroll: bool,
@@ -130,7 +130,7 @@ impl MacComposition {
             input_order: Rc::new(Vec::new()),
             native_event: 0,
             pointer_capture: PointerCapture::default(),
-            window_move: None,
+            window_move_press: None,
             input_forwarders: FxHashSet::default(),
             event_result: gpui::DispatchEventResult {
                 propagate: true,
@@ -691,6 +691,14 @@ pub(crate) fn start_window_move(state: &Rc<Mutex<MacWindowState>>) {
         )
     };
     clear_pointer_capture(state);
+    let press_in_window = press.as_ref().and_then(|press| unsafe {
+        let movable: Bool = msg_send![window, isMovable];
+        let style: NSWindowStyleMask = msg_send![window, styleMask];
+        (movable.as_bool() && !style.contains(NSWindowStyleMask::FullScreen))
+            .then(|| msg_send![&**press, locationInWindow])
+    });
+    // Set before AppKit is asked: `window_move_began` clears it.
+    state.lock().fast_composition.window_move_press = press_in_window;
     // `performWindowDragWithEvent:` takes the press that starts the drag. The current event is
     // another one when handling the press ran the run loop.
     unsafe {
@@ -703,70 +711,31 @@ pub(crate) fn start_window_move(state: &Rc<Mutex<MacWindowState>>) {
         };
         let _: () = msg_send![window, performWindowDragWithEvent: event];
     }
-    let window_move = press.and_then(|press| unsafe {
-        WindowMove::new(window, Retained::as_ptr(&press).cast_mut().cast())
-    });
-    state.lock().fast_composition.window_move = window_move;
 }
 
-/// A window move AppKit was asked for and may not start: macOS 27.2 can end the drag of
-/// `performWindowDragWithEvent:` at once ("Window move completed without beginning"). The window
-/// then still gets the drag's events, and [`continue_window_move`] moves it with them.
-#[derive(Clone, Copy)]
-struct WindowMove {
-    /// The press in the window, which stays under the pointer.
-    press: NSPoint,
-    /// Where the window was last. Anywhere else, AppKit is moving it.
-    origin: NSPoint,
+/// AppKit started its own window drag. The view still gets that drag's events (macOS 27.3), so
+/// without this [`continue_window_move`] would move the window as well.
+pub(crate) fn window_move_began(state: &Rc<Mutex<MacWindowState>>) {
+    state.lock().fast_composition.window_move_press = None;
 }
 
-impl WindowMove {
-    unsafe fn new(window: Id, press: Id) -> Option<Self> {
-        unsafe {
-            let movable: Bool = msg_send![window, isMovable];
-            let style: NSWindowStyleMask = msg_send![window, styleMask];
-            if !movable.as_bool() || style.contains(NSWindowStyleMask::FullScreen) {
-                return None;
-            }
-            let frame: NSRect = msg_send![window, frame];
-            let press: NSPoint = msg_send![press, locationInWindow];
-            Some(Self {
-                press,
-                origin: frame.origin,
-            })
-        }
-    }
-
-    /// The origin that keeps the press under `pointer` for the window at `frame`, with its title
-    /// bar below `top`, the menu bar's lower edge. None once AppKit moves the window itself.
-    fn next_origin(&self, frame: NSRect, pointer: NSPoint, top: Option<f64>) -> Option<NSPoint> {
-        if (frame.origin.x - self.origin.x).abs() > 1.
-            || (frame.origin.y - self.origin.y).abs() > 1.
-        {
-            return None;
-        }
-        let y = pointer.y - self.press.y;
-        let y = top.map_or(y, |top| y.min(top - frame.size.height));
-        Some(NSPoint::new(pointer.x - self.press.x, y))
-    }
-}
-
-/// Moves the window with a drag event that AppKit's own window drag did not take. Returns whether
-/// the event was used.
+/// Moves the window with a drag event when AppKit did not start the drag it was asked for: macOS
+/// 27.2.1 can end it at once ("Window move completed without beginning"). Returns whether the
+/// event was used.
 pub(crate) fn continue_window_move(state: &Rc<Mutex<MacWindowState>>, event: Id) -> bool {
     let kind: NSEventType = unsafe { msg_send![event, type] };
-    let (window, current) = {
+    let (window, press) = {
         // AppKit can re-enter event delivery during a window state update.
         let Some(mut state) = state.try_lock() else {
             return false;
         };
-        let Some(current) = state.fast_composition.window_move else {
+        let Some(press) = state.fast_composition.window_move_press else {
             return false;
         };
         if matches!(kind, NSEventType::LeftMouseDown | NSEventType::LeftMouseUp) {
-            state.fast_composition.window_move = None;
+            state.fast_composition.window_move_press = None;
         }
-        (state.native_window, current)
+        (state.native_window, press)
     };
     if kind != NSEventType::LeftMouseDragged {
         return false;
@@ -779,19 +748,22 @@ pub(crate) fn continue_window_move(state: &Rc<Mutex<MacWindowState>>, event: Id)
     };
     let pointer = CGEvent::unflipped_location(Some(cg_event));
     // The lock is released: AppKit calls `windowDidMove:` from `setFrameOrigin:`.
-    let origin = unsafe {
+    unsafe {
         let frame: NSRect = msg_send![window, frame];
-        current
-            .next_origin(frame, pointer, visible_top(pointer))
-            .map(|origin| {
-                let _: () = msg_send![window, setFrameOrigin: origin];
-                let frame: NSRect = msg_send![window, frame];
-                frame.origin
-            })
-    };
-    state.lock().fast_composition.window_move =
-        origin.map(|origin| WindowMove { origin, ..current });
-    origin.is_some()
+        let origin = dragged_origin(press, frame.size.height, pointer, visible_top(pointer));
+        let _: () = msg_send![window, setFrameOrigin: origin];
+    }
+    true
+}
+
+/// The origin that keeps `press`, a point in the window, under `pointer`, with the top of a window
+/// of this `height` below `top`, the menu bar's lower edge.
+fn dragged_origin(press: NSPoint, height: f64, pointer: NSPoint, top: Option<f64>) -> NSPoint {
+    let y = pointer.y - press.y;
+    NSPoint::new(
+        pointer.x - press.x,
+        top.map_or(y, |top| y.min(top - height)),
+    )
 }
 
 /// The top of the area below the menu bar on the screen under `pointer`.
